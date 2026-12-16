@@ -12,6 +12,7 @@ import { createBridgeServer, ensureBridge, loadDefaultPinnedExtensionId } from '
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const contentScriptSource = fs.readFileSync(path.resolve(__dirname, '../extension/content.js'), 'utf8');
+const pageHookSource = fs.readFileSync(path.resolve(__dirname, '../extension/page-hook.js'), 'utf8');
 const PINNED_ID = loadDefaultPinnedExtensionId();
 
 function pickEphemeralPort() {
@@ -140,18 +141,19 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
   try {
     const toolsList = await client.listTools();
     const names = new Set(toolsList.tools.map((t) => t.name));
-    assert.equal(names.size, 21);
+    assert.equal(names.size, 23);
     for (const expected of [
       'browser_status', 'browser_list_tabs', 'browser_open_tab', 'browser_activate_tab', 'browser_close_tab',
       'browser_navigate', 'browser_snapshot', 'browser_get_page_data', 'browser_query',
       'browser_click', 'browser_fill', 'browser_select', 'browser_check', 'browser_hover',
       'browser_press_key', 'browser_scroll', 'browser_drag', 'browser_upload_file',
-      'browser_wait', 'browser_screenshot', 'browser_storage'
+      'browser_wait', 'browser_screenshot', 'browser_storage',
+      'browser_console', 'browser_network'
     ]) {
       assert.ok(names.has(expected), `Missing MCP tool: ${expected}`);
     }
 
-    // Boot real JSDOM + real content.js engine behind a mock Chrome extension WS client
+    // Boot real JSDOM + real page-hook.js + real content.js engine behind a mock Chrome extension WS client
     const dom = new JSDOM(`
       <html>
         <head><title>E2E Test Page</title></head>
@@ -168,6 +170,18 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
         </body>
       </html>
     `, { url: 'https://local.test/tasks' });
+    dom.window.fetch = async () => ({
+      status: 201,
+      statusText: 'Created',
+      ok: true,
+      headers: [['content-type', 'application/json']],
+      clone() {
+        return { text: async () => '{"saved":true,"id":99}' };
+      }
+    });
+    const hookFn = new dom.window.Function('globalThis', pageHookSource);
+    hookFn(dom.window);
+    dom.window.__EX_DEV_INSTALL_PAGE_HOOK__(dom.window, dom.window.document);
     const fn = new dom.window.Function('globalThis', contentScriptSource);
     fn(dom.window);
     const engine = dom.window.__EX_DEV_CREATE_ENGINE__(dom.window, dom.window.document);
@@ -176,6 +190,8 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
       const title = dom.window.document.getElementById('title-input').value;
       const prio = dom.window.document.getElementById('priority').value;
       dom.window.document.getElementById('output').textContent = `SAVED:${title}:${prio}`;
+      dom.window.console.warn('task_saved_event', title);
+      dom.window.fetch('/api/tasks', { method: 'POST', body: JSON.stringify({ title, prio }) });
     });
 
     const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -218,7 +234,20 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
     const dataJson = JSON.parse(dataRes.content[0].text);
     assert.ok(dataJson.text.content.includes('SAVED:构建底座扩展:high'));
 
-    // 5. browser_screenshot returns image block AND saves file
+    // 5. browser_console & browser_network verify captured logs and fetch JSON body
+    await new Promise((r) => setTimeout(r, 20));
+    const consoleRes = await client.callTool({ name: 'browser_console', arguments: { levels: ['warn'] } });
+    const consoleJson = JSON.parse(consoleRes.content[0].text);
+    assert.equal(consoleJson.entries.length, 1);
+    assert.ok(consoleJson.entries[0].text.includes('task_saved_event'));
+
+    const netRes = await client.callTool({ name: 'browser_network', arguments: { urlContains: '/api/tasks' } });
+    const netJson = JSON.parse(netRes.content[0].text);
+    assert.equal(netJson.entries.length, 1);
+    assert.equal(netJson.entries[0].status, 201);
+    assert.ok(netJson.entries[0].responseBody.includes('"saved":true'));
+
+    // 6. browser_screenshot returns image block AND saves file
     const shotRes = await client.callTool({ name: 'browser_screenshot', arguments: { savePath: tmpShot } });
     assert.equal(shotRes.content[0].type, 'image');
     assert.equal(shotRes.content[0].mimeType, 'image/png');

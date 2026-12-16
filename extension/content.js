@@ -2033,10 +2033,65 @@
       return { ok: false, code: 'INVALID_PARAMS', error: `Unsupported storage operation: ${op}` };
     }
 
+    function queryPageHook(op, params = {}) {
+      const targetNode = doc || win;
+      const CustomEventCtor = win.CustomEvent || globalScope.CustomEvent;
+      if (!targetNode || !CustomEventCtor) {
+        return { ok: false, code: 'HOOK_UNAVAILABLE', error: 'CustomEvent unavailable' };
+      }
+
+      const reqId = `exdev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      let response = null;
+      const onRes = (ev) => {
+        let d = ev && ev.detail;
+        if (typeof d === 'string') {
+          try { d = JSON.parse(d); } catch { return; }
+        }
+        if (d && d.reqId === reqId) {
+          response = d;
+        }
+      };
+
+      targetNode.addEventListener('__ex_dev_hook_res__', onRes);
+      try {
+        targetNode.dispatchEvent(new CustomEventCtor('__ex_dev_hook_req__', {
+          detail: JSON.stringify({ reqId, op, params })
+        }));
+      } finally {
+        targetNode.removeEventListener('__ex_dev_hook_res__', onRes);
+      }
+
+      if (!response) {
+        return {
+          ok: true,
+          data: {
+            hookActive: false,
+            entries: [],
+            totalMatched: 0,
+            totalBuffered: 0
+          }
+        };
+      }
+      if (!response.ok) {
+        return { ok: false, code: 'HOOK_ERROR', error: response.error || 'Page hook error' };
+      }
+      return {
+        ok: true,
+        data: {
+          hookActive: true,
+          ...response.data
+        }
+      };
+    }
+
     async function handleAction(action, params = {}) {
       switch (action) {
         case '__ping':
           return { ok: true, data: { ready: true, url: win.location?.href || '' } };
+        case 'console':
+          return queryPageHook('get_console', params);
+        case 'network':
+          return queryPageHook('get_network', params);
         case 'snapshot':
           return snapshot(params);
         case 'get_page_data':
@@ -2086,6 +2141,7 @@
       uploadFile,
       wait,
       storage,
+      queryPageHook,
       detectOverlays,
       registerElement,
       getElementByRef

@@ -2,6 +2,7 @@ const EXTENSION_VERSION = chrome.runtime.getManifest?.().version || '1.0.0';
 const ALARM_NAME = 'ex-dev-watchdog';
 const STORAGE_KEY = 'exDevConfig';
 const MAX_LOGS = 40;
+const MAX_WEB_REQUESTS_PER_TAB = 200;
 
 const DEFAULT_CONFIG = {
   host: '127.0.0.1',
@@ -18,6 +19,85 @@ let reconnectTimer = null;
 let heartbeatTimer = null;
 let reconnectAttempts = 0;
 let actionLogs = [];
+
+// Passive chrome.webRequest per-tab ring buffer (no debugger permission required)
+const webRequestsByTab = new Map();
+const webRequestById = new Map();
+
+function getTabWebRequests(tabId) {
+  let list = webRequestsByTab.get(tabId);
+  if (!list) {
+    list = [];
+    webRequestsByTab.set(tabId, list);
+  }
+  return list;
+}
+
+function setupWebRequestListeners() {
+  if (!chrome.webRequest) return;
+  const filter = { urls: ['<all_urls>'] };
+
+  chrome.webRequest.onBeforeRequest.addListener((details) => {
+    if (typeof details.tabId !== 'number' || details.tabId < 0) return;
+    const entry = {
+      requestId: details.requestId,
+      tabId: details.tabId,
+      frameId: details.frameId,
+      method: details.method,
+      url: details.url,
+      type: details.type,
+      startedAt: Math.round(details.timeStamp),
+      durationMs: null,
+      statusCode: null,
+      statusLine: '',
+      fromCache: false,
+      ip: null,
+      error: null,
+      responseHeaders: {}
+    };
+    const list = getTabWebRequests(details.tabId);
+    list.push(entry);
+    webRequestById.set(details.requestId, entry);
+    if (list.length > MAX_WEB_REQUESTS_PER_TAB) {
+      const removed = list.splice(0, list.length - MAX_WEB_REQUESTS_PER_TAB);
+      for (const r of removed) webRequestById.delete(r.requestId);
+    }
+  }, filter);
+
+  chrome.webRequest.onCompleted.addListener((details) => {
+    const entry = webRequestById.get(details.requestId);
+    if (!entry) return;
+    entry.statusCode = details.statusCode;
+    entry.statusLine = details.statusLine || '';
+    entry.fromCache = Boolean(details.fromCache);
+    entry.ip = details.ip || null;
+    entry.durationMs = Math.max(0, Math.round(details.timeStamp - entry.startedAt));
+    if (Array.isArray(details.responseHeaders)) {
+      const hdrs = {};
+      for (const h of details.responseHeaders) {
+        if (h && h.name) hdrs[h.name.toLowerCase()] = String(h.value || '').slice(0, 400);
+      }
+      entry.responseHeaders = hdrs;
+    }
+  }, filter, ['responseHeaders']);
+
+  chrome.webRequest.onErrorOccurred.addListener((details) => {
+    const entry = webRequestById.get(details.requestId);
+    if (!entry) return;
+    entry.error = details.error || 'net::ERR_FAILED';
+    entry.durationMs = Math.max(0, Math.round(details.timeStamp - entry.startedAt));
+  }, filter);
+
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    const list = webRequestsByTab.get(tabId);
+    if (list) {
+      for (const r of list) webRequestById.delete(r.requestId);
+      webRequestsByTab.delete(tabId);
+    }
+  });
+}
+
+setupWebRequestListeners();
 
 function logAction(entry) {
   actionLogs.unshift(entry);
@@ -487,6 +567,163 @@ async function handleMultiFrameObservation(tab, action, params) {
   };
 }
 
+async function ensurePageHookInFrame(tabId, frameId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      world: 'MAIN',
+      files: ['page-hook.js']
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function queryWebRequestBuffer(tabId, params = {}) {
+  const list = webRequestsByTab.get(tabId) || [];
+  const urlContains = params.urlContains ? String(params.urlContains).toLowerCase() : '';
+  const method = params.method ? String(params.method).toUpperCase() : '';
+  const statusMin = typeof params.statusMin === 'number' ? params.statusMin : null;
+  const statusMax = typeof params.statusMax === 'number' ? params.statusMax : null;
+  const failedOnly = Boolean(params.failedOnly);
+  const types = Array.isArray(params.resourceTypes) && params.resourceTypes.length > 0
+    ? new Set(params.resourceTypes.map((t) => String(t).toLowerCase()))
+    : null;
+  const limit = Math.min(200, Math.max(1, Number(params.limit) || 50));
+
+  let items = list.filter((item) => {
+    if (urlContains && !item.url.toLowerCase().includes(urlContains)) return false;
+    if (method && item.method !== method) return false;
+    if (types && !types.has(String(item.type).toLowerCase())) return false;
+    if (statusMin !== null && (item.statusCode === null || item.statusCode < statusMin)) return false;
+    if (statusMax !== null && (item.statusCode === null || item.statusCode > statusMax)) return false;
+    if (failedOnly && !(item.error || (item.statusCode !== null && item.statusCode >= 400))) return false;
+    return true;
+  });
+
+  const totalMatched = items.length;
+  if (items.length > limit) {
+    items = items.slice(items.length - limit);
+  }
+
+  if (params.clear) {
+    for (const r of list) webRequestById.delete(r.requestId);
+    webRequestsByTab.set(tabId, []);
+  }
+
+  return {
+    totalBuffered: (webRequestsByTab.get(tabId) || []).length,
+    totalMatched,
+    entries: items
+  };
+}
+
+async function handleConsoleOrNetwork(tab, action, params) {
+  if (isRestrictedUrl(tab.url)) {
+    throw new Error(`Cannot inspect restricted Chrome page: ${tab.url}`);
+  }
+
+  const source = action === 'network' ? (params.source || 'all') : 'api';
+  const needPageHook = action === 'console' || source === 'all' || source === 'api';
+  const needWebRequest = action === 'network' && (source === 'all' || source === 'webRequest');
+
+  const explicitFrameId = typeof params.frameId === 'number' ? params.frameId : null;
+  const includeAllFrames = explicitFrameId === null && params.allFrames !== false;
+  const frames = needPageHook
+    ? (explicitFrameId !== null
+      ? [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }]
+      : includeAllFrames
+        ? await getTabFrames(tab.id, params.maxFrames || 15)
+        : [{ frameId: 0, parentFrameId: -1, url: tab.url }])
+    : [];
+
+  const entries = [];
+  const framesSummary = [];
+  const skippedFrames = [];
+  let hookNewlyInjected = false;
+
+  if (needPageHook) {
+    await Promise.all(frames.map(async (frame) => {
+      try {
+        let resp = await sendToFrame(tab.id, frame.frameId, action, params);
+        if (resp && resp.ok && resp.data && resp.data.hookActive === false) {
+          const injected = await ensurePageHookInFrame(tab.id, frame.frameId);
+          if (injected) {
+            hookNewlyInjected = true;
+            resp = await sendToFrame(tab.id, frame.frameId, action, params);
+          }
+        }
+        if (!resp || !resp.ok) {
+          skippedFrames.push({ frameId: frame.frameId, url: frame.url, reason: resp?.error || 'Frame error' });
+          return;
+        }
+        const frameEntries = (resp.data.entries || []).map((e) => ({
+          frameId: frame.frameId,
+          ...e
+        }));
+        entries.push(...frameEntries);
+        framesSummary.push({
+          frameId: frame.frameId,
+          url: frame.url,
+          hookActive: Boolean(resp.data.hookActive),
+          hookInstalledAt: resp.data.hookInstalledAt || null,
+          matchedCount: frameEntries.length
+        });
+      } catch (err) {
+        skippedFrames.push({
+          frameId: frame.frameId,
+          url: frame.url,
+          reason: String(err && err.message ? err.message : err)
+        });
+      }
+    }));
+  }
+
+  const limit = Math.min(300, Math.max(1, Number(params.limit) || (action === 'console' ? 100 : 50)));
+  if (action === 'console') {
+    entries.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    const sliced = entries.length > limit ? entries.slice(entries.length - limit) : entries;
+    return {
+      tabId: tab.id,
+      tabUrl: tab.url,
+      hookNewlyInjected,
+      note: hookNewlyInjected
+        ? 'Page hook was just injected into this already-open tab; console logs emitted after this point will be captured.'
+        : undefined,
+      totalMatched: entries.length,
+      entries: sliced,
+      framesSummary,
+      skippedFrames
+    };
+  }
+
+  // network
+  entries.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  const apiSliced = entries.length > limit ? entries.slice(entries.length - limit) : entries;
+  const result = {
+    tabId: tab.id,
+    tabUrl: tab.url,
+    source,
+    hookNewlyInjected,
+    note: hookNewlyInjected
+      ? 'Page hook was just injected into this already-open tab; fetch/XHR bodies after this point will be captured (browserRequests from webRequest are already captured).'
+      : undefined
+  };
+  if (needPageHook) {
+    result.apiRequests = {
+      totalMatched: entries.length,
+      entries: apiSliced,
+      framesSummary,
+      skippedFrames
+    };
+  }
+  if (needWebRequest) {
+    result.browserRequests = queryWebRequestBuffer(tab.id, params);
+  }
+  return result;
+}
+
 async function handleTargetedAction(tab, action, params) {
   if (isRestrictedUrl(tab.url)) {
     throw new Error(`Cannot operate on restricted Chrome page: ${tab.url}`);
@@ -701,6 +938,12 @@ async function handleRpc(action, params) {
     case 'query': {
       const tab = await resolveTab(params.tabId);
       return await handleMultiFrameObservation(tab, action, params);
+    }
+
+    case 'console':
+    case 'network': {
+      const tab = await resolveTab(params.tabId);
+      return await handleConsoleOrNetwork(tab, action, params);
     }
 
     case 'click':

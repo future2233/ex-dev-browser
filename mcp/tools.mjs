@@ -433,4 +433,43 @@ export function registerBrowserTools(server, bridge) {
     },
     async (args) => runTool(async () => okText(await bridge.call('storage', args)))
   );
+
+  server.tool(
+    'browser_console',
+    'Read passively buffered console logs (log/info/warn/error/debug) and uncaught JS errors / unhandled promise rejections across main frame and iframes, without attaching chrome.debugger.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Restrict to a specific frameId'),
+      allFrames: z.boolean().optional().describe('Include accessible iframes (default true)'),
+      levels: z.array(z.enum(['log', 'info', 'warn', 'error', 'debug', 'pageerror']))
+        .optional()
+        .describe('Filter by console levels (omit for all)'),
+      search: z.string().optional().describe('Case-insensitive substring filter on message text'),
+      limit: z.number().int().min(1).max(300).optional().describe('Max most-recent entries to return (default 100)'),
+      clear: z.boolean().optional().describe('Clear buffered console logs after reading (default false)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('console', args)))
+  );
+
+  server.tool(
+    'browser_network',
+    'Inspect passively captured network requests without chrome.debugger: apiRequests (fetch/XHR with request & JSON/text response bodies) and browserRequests (all resource types via chrome.webRequest including HTTP status, headers, and net::ERR_* failures).',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Restrict apiRequests to a specific frameId'),
+      allFrames: z.boolean().optional().describe('Include accessible iframes for apiRequests (default true)'),
+      source: z.enum(['all', 'api', 'webRequest']).optional().describe('all=both fetch/XHR bodies + webRequest metadata (default), api=fetch/XHR only, webRequest=browser-level requests only'),
+      urlContains: z.string().optional().describe('Case-insensitive substring filter on request URL'),
+      method: z.string().optional().describe('HTTP method filter, e.g. GET, POST, PUT'),
+      statusMin: z.number().int().optional().describe('Minimum HTTP status code filter'),
+      statusMax: z.number().int().optional().describe('Maximum HTTP status code filter'),
+      failedOnly: z.boolean().optional().describe('Only return failed requests (HTTP >= 400 or network error)'),
+      resourceTypes: z.array(z.string()).optional().describe('Filter browserRequests by chrome.webRequest resource type (e.g. xmlhttprequest, script, main_frame, image)'),
+      includeBodies: z.boolean().optional().describe('Include requestBody & responseBody for fetch/XHR entries (default true)'),
+      maxBodyChars: z.number().int().min(200).max(32768).optional().describe('Max characters per request/response body (default 8000)'),
+      limit: z.number().int().min(1).max(200).optional().describe('Max most-recent entries per source (default 50)'),
+      clear: z.boolean().optional().describe('Clear buffered network entries after reading (default false)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('network', args)))
+  );
 }

@@ -6,9 +6,9 @@
 
 ## 核心特性
 
-- **零 CDP / 零工作台依赖**：基于标准 Chrome MV3 API（`tabs` / `activeTab` / `scripting` / `alarms` / `storage` / `webNavigation`）与 Content Script Isolated World，不开启 `--remote-debugging-port`，不占用 `9222`，不含 `debugger` 权限，可直接装在日常 Chrome 中复用已有标签页与登录态。
+- **零 CDP / 零工作台依赖**：基于标准 Chrome MV3 API（`tabs` / `activeTab` / `scripting` / `alarms` / `storage` / `webNavigation` / 只读 `webRequest`）与 Content Script，不开启 `--remote-debugging-port`，不占用 `9222`，不含 `debugger` 权限、不弹 Chrome 黄色调试横幅，可直接装在日常 Chrome 中复用已有标签页与登录态。
 - **固定公钥 ID 免配置自动配对**：扩展内嵌固定 RSA-2048 公钥（固定扩展 ID：`gnojeeekamejlghchhoghkenekifecpa`），本地 Bridge 默认锁定该扩展 ID 白名单自动配对，用户装好即连，无需手动填写 Token，同时拦截普通网页（防 CSWSH）与第三方扩展的未授权连接。
-- **全动态模式与完整数据提取**：不依赖固定场景或字段白名单；自动扫描主文档、多层级 `iframe` 与 open Shadow DOM，分配跨帧引用 `ref`（如 `f0:e12`），支持分页完整提取全文、Markdown 结构、全量表单与选项、全部表格（`<table>` / ARIA Grid）、链接/图片、当前打开的弹窗/下拉/抽屉浮层及原始 HTML。
+- **全动态模式 + 完整取数 + 无 CDP 控制台/接口观测**：不依赖固定场景或字段白名单；自动扫描主文档、多层级 `iframe` 与 open Shadow DOM，分配跨帧引用 `ref`（如 `f0:e12`），支持分页完整提取全文、Markdown 结构、全量表单/表格/链接/图片/浮层及原始 HTML；同时内置 `MAIN` world 被动环形缓冲与只读 `webRequest` 监听，可直接读取页面 Console 日志、未捕获异常以及 `fetch`/`XHR` 接口 JSON 请求体与响应体（自动跳过 SSE 流防止阻塞）。
 - **全类型页面交互**：不仅覆盖原生 `<select>` 与异步自定义下拉/搜索下拉/多级级联（`optionPath`），还完整覆盖点击（单击/双击/右键/组合键/坐标）、输入（`set`/逐字 `type`/`append`，兼容 React/Vue 受控组件与 `contenteditable`）、复选框/Switch 幂等勾选、悬停捕获菜单、键盘按键、容器与整页滚动、Pointer+HTML5 拖拽、本机文件 `DataTransfer` 上传、动态等待（选择器/文本/URL/DOM 稳定静默窗口）及可见视口截图。
 - **多 Agent 并发复用（Leader/Follower 自动降级）**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge；若已有其他 MCP 实例或独立 Bridge 占用该端口，后续实例会自动切为代理模式复用同一条扩展连接，支持多个本机 Agent / Harness 并发调用不冲突。
 
@@ -18,11 +18,11 @@
 
 ```mermaid
 flowchart LR
-  A["本机 Agent / IDE / Agent Harness"] -->|"MCP stdio"| M["mcp/index.mjs (21 个 browser_* 工具)"]
+  A["本机 Agent / IDE / Agent Harness"] -->|"MCP stdio"| M["mcp/index.mjs (23 个 browser_* 工具)"]
   H["自定义 Harness / 脚本"] -->|"HTTP POST /rpc"| B["mcp/bridge.mjs (127.0.0.1:19366)"]
   M -->|"Host 模式直连 / Proxy 模式转发"| B
-  B <-->|"WS /ws (Origin=固定扩展ID校验 + 20s心跳)"| BG["extension/background.js (MV3 Service Worker)"]
-  BG <-->|"chrome.tabs / scripting / webNavigation"| CS["extension/content.js (全帧 + Shadow DOM 引擎)"]
+  B <-->|"WS /ws (Origin=固定扩展ID校验 + 20s心跳)"| BG["extension/background.js (MV3 SW + webRequest)"]
+  BG <-->|"chrome.tabs / scripting / webNavigation"| CS["extension/content.js + page-hook.js (DOM + Console/API)"]
 ```
 
 ---
@@ -34,21 +34,23 @@ ex-dev/
 ├── extension/                  # Chrome MV3 扩展源码（支持免构建加载或打包 CRX3）
 │   ├── manifest.json           # 标准 MV3 清单（固定公钥 key、i18n、strict CSP、min Chrome 116）
 │   ├── _locales/               # 中/英双语本地化（zh_CN / en）
-│   ├── background.js           # Service Worker：WS 自动重连保活、多帧聚合、标签页与截图调度
+│   ├── background.js           # Service Worker：WS 自动重连保活、多帧聚合、webRequest 监听、标签页与截图调度
 │   ├── content.js              # 动态 DOM / open Shadow DOM 采集与全类型交互引擎
+│   ├── page-hook.js            # document_start MAIN-world 被动钩子：Console/异常与 Fetch/XHR 响应体环形缓冲
 │   ├── popup.html/css/js       # 简洁弹窗：配对状态、扩展 ID、一键启停、折叠高级设置与操作日志
 │   ├── options.html/css/js     # 完整选项页：连接参数、扩展元信息、恢复默认与审计日志
 │   └── icons/                  # 16 / 32 / 48 / 128 标准 PNG 图标
 ├── mcp/
 │   ├── index.mjs               # MCP stdio 服务入口（自动 Host/Proxy 模式）
 │   ├── bridge.mjs              # 本机 WS + HTTP(/health, /rpc) 桥接与安全校验层
-│   ├── tools.mjs               # 21 个 MCP 工具注册与 zod Schema
+│   ├── tools.mjs               # 23 个 MCP 工具注册与 zod Schema
 │   ├── pinned-extension.json   # Bridge 默认信任的固定扩展 ID
 │   └── standalone-bridge.mjs   # 可选独立常驻 Bridge 入口
 ├── scripts/
 │   └── pack-crx.mjs            # MV3 规范校验 + 纯 Node CRX3 / ZIP / 解压包一键打包脚本
 ├── tests/
 │   ├── dom-engine.test.mjs     # 动态采集、Shadow DOM、异步多级下拉与全类型交互测试
+│   ├── page-hook.test.mjs      # Console/未捕获异常/Fetch/XHR/SSE 安全跳过/防 getter 触发测试
 │   ├── bridge-and-mcp.test.mjs # Origin/扩展 ID/Token 防护、多端代理、MCP stdio 端到端测试
 │   └── crx-pack.test.mjs       # MV3 规范、CRX3 RSA-SHA256 验签与固定扩展 ID 测试
 ├── dist/                       # 构建产物目录（已 .gitignore）：.crx / .zip / 解压版 extension/
@@ -128,7 +130,7 @@ curl -X POST http://127.0.0.1:19366/rpc \
 
 ---
 
-## 全部 21 个 MCP 工具一览
+## 全部 23 个 MCP 工具一览
 
 | 分类 | 工具名 | 核心能力 |
 | :--- | :--- | :--- |
@@ -143,6 +145,8 @@ curl -X POST http://127.0.0.1:19366/rpc \
 | | `browser_query` | 按 CSS（支持 `>>>` 穿透 Shadow DOM）、XPath、文本或 ARIA Role 动态查询跨帧元素 |
 | | `browser_screenshot` | 截取可见视口（返回 MCP 图像块，并支持 `savePath` 落盘） |
 | | `browser_storage` | 读取视口/滚动/焦点运行态，或读写 `localStorage` / `sessionStorage` / 非 HttpOnly Cookie |
+| **无 CDP 控制台与网络观测** | `browser_console` | 读取被动缓冲的 `console.log/info/warn/error/debug` 与未捕获异常/Promise 拒绝（支持按级别过滤、关键词搜索与清空；不触发 DOM/对象 getter） |
+| | `browser_network` | 双源网络观测：`apiRequests` 抓取 `fetch`/`XHR` 请求与 JSON/文本响应体（自动跳过 SSE 流），`browserRequests` 经 `webRequest` 汇总全量资源状态码、Header 与 `net::ERR_*` 失败 |
 | **全类型页面交互** | `browser_click` | 单击/双击/右键/组合键点击（支持 `ref` / CSS / XPath / 文本 / 坐标），自动回报 URL 变化与新弹出的浮层 |
 | | `browser_fill` | `set` / 逐字 `type` / `append` 输入，兼容 React/Vue 受控组件、`textarea`、`contenteditable` 与外层容器自动定位 |
 | | `browser_select` | 同时支持原生 `<select>` 与动态自定义下拉/搜索下拉/多级级联（`optionPath`）/弹窗选择器 |

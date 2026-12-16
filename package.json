@@ -13,7 +13,7 @@
     "pack:crx": "node ./scripts/pack-crx.mjs",
     "build": "npm run pack:crx",
     "test": "node --test ./tests/*.test.mjs",
-    "verify": "node --check ./extension/background.js && node --check ./extension/content.js && node --check ./extension/popup.js && node --check ./extension/options.js && node --check ./mcp/index.mjs && node --check ./mcp/bridge.mjs && node --check ./mcp/tools.mjs && node --check ./mcp/standalone-bridge.mjs && node --check ./scripts/pack-crx.mjs && npm test"
+    "verify": "node --check ./extension/background.js && node --check ./extension/content.js && node --check ./extension/page-hook.js && node --check ./extension/popup.js && node --check ./extension/options.js && node --check ./mcp/index.mjs && node --check ./mcp/bridge.mjs && node --check ./mcp/tools.mjs && node --check ./mcp/standalone-bridge.mjs && node --check ./scripts/pack-crx.mjs && npm test"
   },
   "engines": {
     "node": ">=20.0.0"
