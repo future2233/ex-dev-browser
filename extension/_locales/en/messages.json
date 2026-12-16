@@ -1,0 +1,18 @@
+{
+  "extName": {
+    "message": "Ex-Dev Local Agent Bridge",
+    "description": "Extension display name"
+  },
+  "extShortName": {
+    "message": "Ex-Dev",
+    "description": "Short extension name"
+  },
+  "extDescription": {
+    "message": "Chrome MV3 extension bridging full dynamic page data extraction and DOM interactions to local MCP / Agent Harness without CDP.",
+    "description": "Extension description"
+  },
+  "actionTitle": {
+    "message": "Ex-Dev Local Bridge Status & Settings",
+    "description": "Browser action tooltip"
+  }
+}

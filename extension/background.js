@@ -1,0 +1,787 @@
+const EXTENSION_VERSION = chrome.runtime.getManifest?.().version || '1.0.0';
+const ALARM_NAME = 'ex-dev-watchdog';
+const STORAGE_KEY = 'exDevConfig';
+const MAX_LOGS = 40;
+
+const DEFAULT_CONFIG = {
+  host: '127.0.0.1',
+  port: 19366,
+  token: '',
+  enabled: true
+};
+
+let config = { ...DEFAULT_CONFIG };
+let ws = null;
+let connectionState = 'disconnected'; // 'disconnected' | 'connecting' | 'connected'
+let lastError = '';
+let reconnectTimer = null;
+let heartbeatTimer = null;
+let reconnectAttempts = 0;
+let actionLogs = [];
+
+function logAction(entry) {
+  actionLogs.unshift(entry);
+  if (actionLogs.length > MAX_LOGS) {
+    actionLogs.length = MAX_LOGS;
+  }
+}
+
+async function loadConfig() {
+  try {
+    const data = await chrome.storage.local.get(STORAGE_KEY);
+    if (data && data[STORAGE_KEY]) {
+      config = { ...DEFAULT_CONFIG, ...data[STORAGE_KEY] };
+    }
+  } catch {
+    config = { ...DEFAULT_CONFIG };
+  }
+  return config;
+}
+
+async function saveConfig(partial) {
+  config = { ...config, ...partial };
+  await chrome.storage.local.set({ [STORAGE_KEY]: config });
+  return config;
+}
+
+function updateBadge() {
+  if (!config.enabled) {
+    chrome.action.setBadgeText({ text: 'OFF' });
+    chrome.action.setBadgeBackgroundColor({ color: '#64748b' });
+    return;
+  }
+  if (connectionState === 'connected') {
+    chrome.action.setBadgeText({ text: 'ON' });
+    chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+  } else {
+    chrome.action.setBadgeText({ text: '...' });
+    chrome.action.setBadgeBackgroundColor({ color: '#d97706' });
+  }
+}
+
+function clearTimers() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function disconnectSocket() {
+  clearTimers();
+  if (ws) {
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    } catch {
+      // ignore
+    }
+    ws = null;
+  }
+  connectionState = 'disconnected';
+  updateBadge();
+}
+
+function scheduleReconnect() {
+  if (!config.enabled) return;
+  if (reconnectTimer) return;
+  const delays = [800, 1500, 3000, 5000];
+  const delay = delays[Math.min(reconnectAttempts, delays.length - 1)];
+  reconnectAttempts += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
+}
+
+function sendWs(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+async function connect() {
+  await loadConfig();
+  if (!config.enabled) {
+    disconnectSocket();
+    return;
+  }
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  clearTimers();
+  connectionState = 'connecting';
+  updateBadge();
+
+  const host = (config.host || '127.0.0.1').trim();
+  const port = Number(config.port) || 19366;
+  const qs = config.token ? `?token=${encodeURIComponent(config.token)}` : '';
+  const url = `ws://${host}:${port}/ws${qs}`;
+
+  let socket;
+  try {
+    socket = new WebSocket(url);
+  } catch (err) {
+    lastError = String(err.message || err);
+    connectionState = 'disconnected';
+    updateBadge();
+    scheduleReconnect();
+    return;
+  }
+
+  ws = socket;
+
+  socket.onopen = () => {
+    if (ws !== socket) return;
+    reconnectAttempts = 0;
+    lastError = '';
+    connectionState = 'connected';
+    updateBadge();
+
+    sendWs({
+      type: 'hello',
+      client: 'chrome-extension',
+      version: EXTENSION_VERSION,
+      extensionId: chrome.runtime.id,
+      token: config.token || ''
+    });
+
+    heartbeatTimer = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        sendWs({ type: 'ping', ts: Date.now() });
+      }
+    }, 20000);
+  };
+
+  socket.onmessage = async (event) => {
+    if (ws !== socket) return;
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'pong' || msg.type === 'hello_ack') {
+      return;
+    }
+    if (msg.type === 'ping') {
+      sendWs({ type: 'pong', ts: Date.now() });
+      return;
+    }
+
+    if (msg.type === 'rpc' && msg.id && msg.action) {
+      const started = Date.now();
+      try {
+        const result = await handleRpc(msg.action, msg.params || {});
+        const durationMs = Date.now() - started;
+        logAction({
+          ts: Date.now(),
+          action: msg.action,
+          tabId: result && typeof result === 'object' ? result.tabId : msg.params?.tabId,
+          ok: true,
+          durationMs
+        });
+        sendWs({
+          type: 'rpc_result',
+          id: msg.id,
+          ok: true,
+          result
+        });
+      } catch (err) {
+        const durationMs = Date.now() - started;
+        const message = err && err.message ? err.message : String(err);
+        logAction({
+          ts: Date.now(),
+          action: msg.action,
+          tabId: msg.params?.tabId,
+          ok: false,
+          error: message,
+          durationMs
+        });
+        sendWs({
+          type: 'rpc_result',
+          id: msg.id,
+          ok: false,
+          error: {
+            message,
+            code: err && err.code ? err.code : 'EXECUTION_ERROR'
+          }
+        });
+      }
+    }
+  };
+
+  socket.onerror = () => {
+    if (ws !== socket) return;
+    lastError = '连接失败';
+  };
+
+  socket.onclose = (ev) => {
+    if (ws !== socket) return;
+    clearTimers();
+    ws = null;
+    connectionState = 'disconnected';
+    if (ev.reason) {
+      lastError = ev.reason;
+    }
+    updateBadge();
+    scheduleReconnect();
+  };
+}
+
+function isRestrictedUrl(url) {
+  if (!url) return false;
+  return /^(chrome|chrome-extension|edge|devtools|view-source|about:newtab|chrome-search):/i.test(url)
+    || /^https?:\/\/chromewebstore\.google\.com\//i.test(url)
+    || /^https?:\/\/chrome\.google\.com\/webstore/i.test(url);
+}
+
+function isFrameScriptableUrl(url) {
+  if (!url) return false;
+  return /^(https?|file):/i.test(url) || url === 'about:blank' || url === 'about:srcdoc';
+}
+
+async function resolveTab(tabId) {
+  if (typeof tabId === 'number') {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab) throw new Error(`Tab ${tabId} not found`);
+    return tab;
+  }
+  const focusedTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (focusedTabs && focusedTabs.length > 0) {
+    return focusedTabs[0];
+  }
+  const anyActive = await chrome.tabs.query({ active: true });
+  if (anyActive && anyActive.length > 0) {
+    return anyActive[0];
+  }
+  const allTabs = await chrome.tabs.query({});
+  if (allTabs && allTabs.length > 0) {
+    return allTabs[0];
+  }
+  throw new Error('No open tabs found in Chrome');
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = async (timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        resolve({ tab, timedOut });
+      } catch {
+        resolve({ tab: null, timedOut });
+      }
+    };
+
+    const onUpdated = (updatedTabId, info) => {
+      if (updatedTabId === tabId && info.status === 'complete') {
+        done(false);
+      }
+    };
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    const timer = setTimeout(() => done(true), Math.max(500, timeoutMs));
+
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab && tab.status === 'complete') {
+        // Give navigation a brief moment in case update just started
+      }
+    }).catch(() => done(false));
+  });
+}
+
+async function sendToFrame(tabId, frameId, action, params = {}) {
+  const payload = { __exDev: true, action, params };
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, payload, { frameId });
+    return res;
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (msg.includes('Receiving end does not exist') || msg.includes('Could not establish connection')) {
+      await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        files: ['content.js']
+      });
+      return await chrome.tabs.sendMessage(tabId, payload, { frameId });
+    }
+    throw err;
+  }
+}
+
+async function getTabFrames(tabId, maxFrames = 15) {
+  try {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    if (!Array.isArray(frames) || frames.length === 0) {
+      return [{ frameId: 0, parentFrameId: -1, url: '' }];
+    }
+    const sorted = frames
+      .filter((f) => f.frameId === 0 || isFrameScriptableUrl(f.url))
+      .sort((a, b) => a.frameId - b.frameId)
+      .slice(0, maxFrames);
+    if (!sorted.some((f) => f.frameId === 0)) {
+      sorted.unshift({ frameId: 0, parentFrameId: -1, url: '' });
+    }
+    return sorted;
+  } catch {
+    return [{ frameId: 0, parentFrameId: -1, url: '' }];
+  }
+}
+
+function parseFrameFromRef(ref) {
+  if (typeof ref !== 'string') return null;
+  const match = /^f(\d+):(e\d+)$/i.exec(ref.trim());
+  if (!match) return null;
+  return { frameId: Number(match[1]), localRef: match[2] };
+}
+
+function prefixFrameRefs(value, frameId) {
+  if (!value || typeof value !== 'object') return value;
+  const prefix = `f${frameId}:`;
+  const tag = (r) => (typeof r === 'string' && !r.startsWith('f') ? prefix + r : r);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => prefixFrameRefs(item, frameId));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if ((k === 'ref' || k === 'activeElementRef') && typeof v === 'string') {
+      out[k] = tag(v);
+    } else if (k === 'interactiveRefs' && Array.isArray(v)) {
+      out[k] = v.map(tag);
+    } else if (v && typeof v === 'object') {
+      out[k] = prefixFrameRefs(v, frameId);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+async function handleMultiFrameObservation(tab, action, params) {
+  if (isRestrictedUrl(tab.url)) {
+    throw new Error(`Cannot inspect restricted Chrome page: ${tab.url}`);
+  }
+
+  const explicitFrameId = typeof params.frameId === 'number' ? params.frameId : null;
+  const includeAllFrames = explicitFrameId === null && params.allFrames !== false;
+  const frames = explicitFrameId !== null
+    ? [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }]
+    : includeAllFrames
+      ? await getTabFrames(tab.id, params.maxFrames || 15)
+      : [{ frameId: 0, parentFrameId: -1, url: tab.url }];
+
+  const frameResults = [];
+  const skippedFrames = [];
+
+  await Promise.all(frames.map(async (frame) => {
+    try {
+      const resp = await sendToFrame(tab.id, frame.frameId, action, params);
+      if (!resp || resp.ok === false) {
+        skippedFrames.push({
+          frameId: frame.frameId,
+          url: frame.url,
+          reason: resp?.error || 'Frame returned error'
+        });
+        return;
+      }
+      frameResults.push({
+        frameId: frame.frameId,
+        parentFrameId: frame.parentFrameId,
+        url: frame.url || resp.data?.url || '',
+        data: prefixFrameRefs(resp.data, frame.frameId)
+      });
+    } catch (err) {
+      skippedFrames.push({
+        frameId: frame.frameId,
+        url: frame.url,
+        reason: String(err && err.message ? err.message : err)
+      });
+    }
+  }));
+
+  frameResults.sort((a, b) => a.frameId - b.frameId);
+  if (frameResults.length === 0) {
+    const firstReason = skippedFrames[0]?.reason || 'No accessible frame responded';
+    throw new Error(`Failed to inspect tab ${tab.id} (${tab.url}): ${firstReason}`);
+  }
+
+  const main = frameResults.find((f) => f.frameId === 0) || frameResults[0];
+  const subframes = frameResults.filter((f) => f !== main);
+
+  if (action === 'snapshot') {
+    return {
+      tabId: tab.id,
+      windowId: tab.windowId,
+      tabTitle: tab.title,
+      tabUrl: tab.url,
+      frameId: main.frameId,
+      ...main.data,
+      subframes: subframes.map((sf) => ({
+        frameId: sf.frameId,
+        parentFrameId: sf.parentFrameId,
+        url: sf.url,
+        title: sf.data.title,
+        overlays: sf.data.overlays,
+        elements: sf.data.elements,
+        elementCount: sf.data.elementCount
+      })),
+      framesSummary: frameResults.map((f) => ({
+        frameId: f.frameId,
+        parentFrameId: f.parentFrameId,
+        url: f.url,
+        elementCount: f.data.elementCount ?? 0
+      })),
+      skippedFrames
+    };
+  }
+
+  if (action === 'get_page_data') {
+    return {
+      tabId: tab.id,
+      windowId: tab.windowId,
+      tabTitle: tab.title,
+      tabUrl: tab.url,
+      frameId: main.frameId,
+      ...main.data,
+      subframes: subframes.map((sf) => ({
+        frameId: sf.frameId,
+        parentFrameId: sf.parentFrameId,
+        url: sf.url,
+        ...sf.data
+      })),
+      framesSummary: frameResults.map((f) => ({
+        frameId: f.frameId,
+        parentFrameId: f.parentFrameId,
+        url: f.url
+      })),
+      skippedFrames
+    };
+  }
+
+  // query
+  const matches = [];
+  for (const fr of frameResults) {
+    for (const item of fr.data.matches || []) {
+      matches.push({ frameId: fr.frameId, frameUrl: fr.url, ...item });
+    }
+  }
+  return {
+    tabId: tab.id,
+    tabUrl: tab.url,
+    totalMatches: matches.length,
+    matches,
+    skippedFrames
+  };
+}
+
+async function handleTargetedAction(tab, action, params) {
+  if (isRestrictedUrl(tab.url)) {
+    throw new Error(`Cannot operate on restricted Chrome page: ${tab.url}`);
+  }
+
+  const parsedRef = parseFrameFromRef(params.ref);
+  const parsedTargetRef = parseFrameFromRef(params.targetRef);
+  let frameId = typeof params.frameId === 'number'
+    ? params.frameId
+    : (parsedRef ? parsedRef.frameId : (parsedTargetRef ? parsedTargetRef.frameId : 0));
+
+  const normalizedParams = { ...params };
+  if (parsedRef) normalizedParams.ref = parsedRef.localRef;
+  if (parsedTargetRef) normalizedParams.targetRef = parsedTargetRef.localRef;
+
+  const resp = await sendToFrame(tab.id, frameId, action, normalizedParams);
+  if (resp && resp.ok) {
+    return {
+      tabId: tab.id,
+      frameId,
+      ...prefixFrameRefs(resp.data, frameId)
+    };
+  }
+
+  // Auto-fallback across child iframes when selector/xpath/text target wasn't found in main frame
+  const canProbeSubframes =
+    resp?.code === 'NOT_FOUND'
+    && typeof params.frameId !== 'number'
+    && !parsedRef
+    && params.allFrames !== false;
+
+  if (canProbeSubframes) {
+    const frames = await getTabFrames(tab.id, 15);
+    for (const frame of frames) {
+      if (frame.frameId === frameId) continue;
+      try {
+        const subResp = await sendToFrame(tab.id, frame.frameId, action, normalizedParams);
+        if (subResp && subResp.ok) {
+          return {
+            tabId: tab.id,
+            frameId: frame.frameId,
+            ...prefixFrameRefs(subResp.data, frame.frameId)
+          };
+        }
+      } catch {
+        // continue searching frames
+      }
+    }
+  }
+
+  const err = new Error(resp?.error || `Action "${action}" failed in frame ${frameId}`);
+  err.code = resp?.code || 'ACTION_FAILED';
+  throw err;
+}
+
+async function handleRpc(action, params) {
+  switch (action) {
+    case 'status': {
+      let activeTab = null;
+      try {
+        const t = await resolveTab();
+        activeTab = { tabId: t.id, windowId: t.windowId, title: t.title, url: t.url, status: t.status };
+      } catch {
+        activeTab = null;
+      }
+      return {
+        extensionVersion: EXTENSION_VERSION,
+        extensionId: chrome.runtime.id,
+        connectionState,
+        bridgeHost: config.host,
+        bridgePort: config.port,
+        tokenConfigured: Boolean(config.token),
+        activeTab
+      };
+    }
+
+    case 'list_tabs': {
+      const tabs = await chrome.tabs.query({});
+      let focusedWindowId = null;
+      try {
+        const win = await chrome.windows.getLastFocused();
+        focusedWindowId = win?.id ?? null;
+      } catch {
+        // ignore
+      }
+      return {
+        focusedWindowId,
+        count: tabs.length,
+        tabs: tabs.map((t) => ({
+          tabId: t.id,
+          windowId: t.windowId,
+          index: t.index,
+          active: t.active,
+          inFocusedWindow: t.windowId === focusedWindowId,
+          title: t.title || '',
+          url: t.url || '',
+          status: t.status || '',
+          pinned: Boolean(t.pinned),
+          incognito: Boolean(t.incognito)
+        }))
+      };
+    }
+
+    case 'open_tab': {
+      const url = params.url || 'about:blank';
+      const active = params.active !== false;
+      const created = await chrome.tabs.create({ url, active });
+      let finalTab = created;
+      let timedOut = false;
+      if (params.waitUntil !== 'none' && /^https?:/i.test(url)) {
+        const waited = await waitForTabComplete(created.id, params.timeoutMs || 15000);
+        if (waited.tab) finalTab = waited.tab;
+        timedOut = waited.timedOut;
+      }
+      return {
+        tabId: finalTab.id,
+        windowId: finalTab.windowId,
+        title: finalTab.title || '',
+        url: finalTab.url || url,
+        status: finalTab.status || '',
+        timedOut
+      };
+    }
+
+    case 'activate_tab': {
+      const tab = await resolveTab(params.tabId);
+      await chrome.tabs.update(tab.id, { active: true });
+      if (params.focusWindow !== false && typeof tab.windowId === 'number') {
+        try {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        } catch {
+          // ignore
+        }
+      }
+      const updated = await chrome.tabs.get(tab.id);
+      return {
+        tabId: updated.id,
+        windowId: updated.windowId,
+        title: updated.title || '',
+        url: updated.url || '',
+        active: updated.active
+      };
+    }
+
+    case 'close_tab': {
+      const tab = await resolveTab(params.tabId);
+      await chrome.tabs.remove(tab.id);
+      return { closed: true, tabId: tab.id, url: tab.url || '' };
+    }
+
+    case 'navigate': {
+      const tab = await resolveTab(params.tabId);
+      const navType = params.type || (params.url ? 'url' : 'reload');
+      const waitUntil = params.waitUntil || 'complete';
+      const timeoutMs = params.timeoutMs || 15000;
+
+      if (navType === 'url') {
+        if (!params.url) throw new Error('navigate type="url" requires url');
+        await chrome.tabs.update(tab.id, { url: params.url });
+      } else if (navType === 'reload') {
+        await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.ignoreCache) });
+      } else if (navType === 'back') {
+        await chrome.tabs.goBack(tab.id);
+      } else if (navType === 'forward') {
+        await chrome.tabs.goForward(tab.id);
+      } else {
+        throw new Error(`Unsupported navigate type: ${navType}`);
+      }
+
+      let finalTab = await chrome.tabs.get(tab.id);
+      let timedOut = false;
+      if (waitUntil !== 'none') {
+        const waited = await waitForTabComplete(tab.id, timeoutMs);
+        if (waited.tab) finalTab = waited.tab;
+        timedOut = waited.timedOut;
+      }
+
+      return {
+        tabId: finalTab.id,
+        title: finalTab.title || '',
+        url: finalTab.url || '',
+        status: finalTab.status || '',
+        timedOut
+      };
+    }
+
+    case 'screenshot': {
+      const tab = await resolveTab(params.tabId);
+      if (!tab.active && params.activateIfNeeded !== false) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const format = params.format === 'jpeg' ? 'jpeg' : 'png';
+      const options = { format };
+      if (format === 'jpeg' && typeof params.quality === 'number') {
+        options.quality = Math.min(100, Math.max(1, Math.round(params.quality)));
+      }
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, options);
+      const commaIdx = dataUrl.indexOf(',');
+      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      return {
+        tabId: tab.id,
+        title: tab.title || '',
+        url: tab.url || '',
+        mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+        base64
+      };
+    }
+
+    case 'snapshot':
+    case 'get_page_data':
+    case 'query': {
+      const tab = await resolveTab(params.tabId);
+      return await handleMultiFrameObservation(tab, action, params);
+    }
+
+    case 'click':
+    case 'fill':
+    case 'select':
+    case 'check':
+    case 'hover':
+    case 'press_key':
+    case 'scroll':
+    case 'drag':
+    case 'upload_file':
+    case 'wait':
+    case 'storage': {
+      const tab = await resolveTab(params.tabId);
+      return await handleTargetedAction(tab, action, params);
+    }
+
+    default:
+      throw new Error(`Unknown RPC action: ${action}`);
+  }
+}
+
+// Popup message handler
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || !message.__exDevPopup) return;
+  (async () => {
+    if (message.cmd === 'get_state') {
+      await loadConfig();
+      sendResponse({
+        config,
+        connectionState,
+        lastError,
+        logs: actionLogs
+      });
+      return;
+    }
+    if (message.cmd === 'update_config') {
+      await saveConfig(message.config || {});
+      disconnectSocket();
+      reconnectAttempts = 0;
+      if (config.enabled) {
+        connect();
+      }
+      sendResponse({ ok: true, config });
+      return;
+    }
+    if (message.cmd === 'reconnect') {
+      disconnectSocket();
+      reconnectAttempts = 0;
+      await connect();
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.cmd === 'clear_logs') {
+      actionLogs = [];
+      sendResponse({ ok: true });
+    }
+  })();
+  return true;
+});
+
+function ensureWatchdogAlarm() {
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM_NAME) {
+    connect();
+  }
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  ensureWatchdogAlarm();
+  connect();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  ensureWatchdogAlarm();
+  connect();
+});
+
+// Boot on service worker wake
+ensureWatchdogAlarm();
+connect();

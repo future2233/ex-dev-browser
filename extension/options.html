@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ex-Dev 扩展配置</title>
+  <link rel="stylesheet" href="popup.css" />
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="title-wrap">
+        <span id="statusDot" class="dot disconnected"></span>
+        <div>
+          <h1>Ex-Dev Bridge 选项</h1>
+          <p id="statusText" class="subtitle">正在读取状态...</p>
+        </div>
+      </div>
+      <label class="switch" title="启用/暂停本地桥接">
+        <input type="checkbox" id="enabledToggle" checked />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card">
+      <div class="section-header"><span>本机 Bridge 连接配置</span></div>
+      <div class="field-row">
+        <label for="hostInput">地址</label>
+        <input id="hostInput" type="text" value="127.0.0.1" placeholder="127.0.0.1" />
+      </div>
+      <div class="field-row">
+        <label for="portInput">端口</label>
+        <input id="portInput" type="number" min="1024" max="65535" value="19366" />
+      </div>
+      <div class="field-row">
+        <label for="tokenInput">Token</label>
+        <input id="tokenInput" type="password" placeholder="可选（需与 EX_DEV_TOKEN 一致）" />
+      </div>
+      <div class="actions">
+        <button id="saveBtn" class="btn primary">保存并重连</button>
+        <button id="reconnectBtn" class="btn">立即重连</button>
+        <button id="resetBtn" class="btn">恢复默认</button>
+      </div>
+      <p id="feedback" class="feedback"></p>
+    </section>
+
+    <section class="card">
+      <div class="section-header"><span>扩展元信息</span></div>
+      <div class="meta-grid">
+        <span class="meta-key">扩展 ID</span>
+        <span id="extIdText" class="meta-val">-</span>
+        <span class="meta-key">版本号</span>
+        <span id="extVersionText" class="meta-val">-</span>
+        <span class="meta-key">WS 地址</span>
+        <span id="wsUrlText" class="meta-val">-</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <span>最近调用审计日志</span>
+        <button id="clearLogsBtn" class="link-btn">清空</button>
+      </div>
+      <ul id="logsList" class="logs">
+        <li class="empty">暂无调用记录</li>
+      </ul>
+    </section>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>

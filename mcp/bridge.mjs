@@ -1,0 +1,462 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PINNED_EXT_PATH = path.join(__dirname, 'pinned-extension.json');
+
+export const DEFAULT_HOST = '127.0.0.1';
+export const DEFAULT_PORT = 19366;
+export const BRIDGE_SERVICE_NAME = 'ex-dev-bridge';
+export const BRIDGE_VERSION = '1.0.0';
+
+export function loadDefaultPinnedExtensionId() {
+  try {
+    if (!fs.existsSync(PINNED_EXT_PATH)) return null;
+    const data = JSON.parse(fs.readFileSync(PINNED_EXT_PATH, 'utf8'));
+    if (data && typeof data.extensionId === 'string' && /^[a-p]{32}$/.test(data.extensionId)) {
+      return data.extensionId;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function resolveAllowedExtensionIds(options = {}) {
+  if (options.allowAnyExtension === true || process.env.EX_DEV_ALLOW_ANY_EXTENSION === '1') {
+    return null; // allow any chrome-extension:// origin
+  }
+  if (Array.isArray(options.allowedExtensionIds)) {
+    return options.allowedExtensionIds.filter(Boolean);
+  }
+  if (process.env.EX_DEV_ALLOWED_EXTENSION_IDS) {
+    return process.env.EX_DEV_ALLOWED_EXTENSION_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  const pinned = loadDefaultPinnedExtensionId();
+  return pinned ? [pinned] : null;
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function isAllowedOrigin(origin, allowedExtensionIds = null) {
+  if (!origin) return true; // Local Node / CLI client without browser Origin header
+  const m = /^chrome-extension:\/\/([a-p]{32})$/i.exec(origin);
+  if (!m) return false;
+  if (!allowedExtensionIds || allowedExtensionIds.length === 0) return true;
+  return allowedExtensionIds.includes(m[1].toLowerCase());
+}
+
+function readJsonBody(req, maxBytes = 25 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch (err) {
+        reject(new Error(`Invalid JSON body: ${err.message}`));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+export function createBridgeServer(options = {}) {
+  const host = options.host || DEFAULT_HOST;
+  const port = Number(options.port) || DEFAULT_PORT;
+  const token = options.token || '';
+  const allowedExtensionIds = resolveAllowedExtensionIds(options);
+  const logger = options.logger || (() => {});
+
+  let extensionWs = null;
+  let extensionInfo = null;
+  let connectedAt = null;
+  const pending = new Map();
+  const extensionWaiters = [];
+
+  function notifyExtensionConnected() {
+    while (extensionWaiters.length > 0) {
+      const waiter = extensionWaiters.shift();
+      clearTimeout(waiter.timer);
+      waiter.resolve(true);
+    }
+  }
+
+  function waitForExtension(waitMs = 2500) {
+    if (extensionWs && extensionWs.readyState === 1) {
+      return Promise.resolve(true);
+    }
+    if (waitMs <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = extensionWaiters.indexOf(waiter);
+        if (idx >= 0) extensionWaiters.splice(idx, 1);
+        resolve(false);
+      }, waitMs);
+      extensionWaiters.push(waiter);
+    });
+  }
+
+  function rejectAllPending(reason) {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      pending.delete(id);
+    }
+  }
+
+  async function callExtension(action, params = {}, callOpts = {}) {
+    const timeoutMs = Math.max(1000, Number(callOpts.timeoutMs) || 30000);
+    const waitForExtMs = typeof callOpts.waitForExtensionMs === 'number' ? callOpts.waitForExtensionMs : 2500;
+
+    if (!extensionWs || extensionWs.readyState !== 1) {
+      await waitForExtension(waitForExtMs);
+    }
+    if (!extensionWs || extensionWs.readyState !== 1) {
+      const err = new Error(
+        `Chrome extension (ex-dev) is not connected to ws://${host}:${port}/ws. `
+        + `Load ex-dev/extension in chrome://extensions and ensure it is enabled.`
+      );
+      err.code = 'EXTENSION_NOT_CONNECTED';
+      throw err;
+    }
+
+    const id = crypto.randomUUID();
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        const err = new Error(`RPC action "${action}" timed out after ${timeoutMs}ms`);
+        err.code = 'RPC_TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+
+      pending.set(id, { resolve, reject, timer, action });
+      try {
+        extensionWs.send(JSON.stringify({ type: 'rpc', id, action, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  function getStatus() {
+    return {
+      ok: true,
+      service: BRIDGE_SERVICE_NAME,
+      version: BRIDGE_VERSION,
+      mode: 'host',
+      host,
+      port: server.address()?.port ?? port,
+      pairingMode: allowedExtensionIds ? (token ? 'pinned-id+token' : 'pinned-extension-id') : (token ? 'token' : 'open-local'),
+      allowedExtensionIds: allowedExtensionIds || ['*'],
+      tokenRequired: Boolean(token),
+      extensionConnected: Boolean(extensionWs && extensionWs.readyState === 1),
+      extensionInfo,
+      connectedAt,
+      pendingRequests: pending.size
+    };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || '/', `http://${host}:${port}`);
+    const origin = req.headers.origin;
+
+    if (!isAllowedOrigin(origin, allowedExtensionIds)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden origin' }));
+      return;
+    }
+
+    if (req.method === 'GET' && urlObj.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(getStatus()));
+      return;
+    }
+
+    if (req.method === 'POST' && urlObj.pathname === '/rpc') {
+      if (token) {
+        const supplied = req.headers['x-ex-dev-token'] || urlObj.searchParams.get('token') || '';
+        if (!safeEqual(supplied, token)) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Unauthorized: invalid token' }));
+          return;
+        }
+      }
+
+      try {
+        const body = await readJsonBody(req);
+        if (!body || typeof body.action !== 'string') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Missing string field: action' }));
+          return;
+        }
+        const result = await callExtension(body.action, body.params || {}, {
+          timeoutMs: body.timeoutMs,
+          waitForExtensionMs: body.waitForExtensionMs
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result }));
+      } catch (err) {
+        const status = err.code === 'EXTENSION_NOT_CONNECTED' ? 503 : 500;
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: false,
+          code: err.code || 'RPC_ERROR',
+          error: err.message || String(err)
+        }));
+      }
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+  });
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 50 * 1024 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    const urlObj = new URL(req.url || '/', `http://${host}:${port}`);
+    if (urlObj.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const origin = req.headers.origin;
+    if (!isAllowedOrigin(origin, allowedExtensionIds)) {
+      logger(`[ex-dev] Rejected WS upgrade from forbidden origin: ${origin}`);
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (token) {
+      const supplied = urlObj.searchParams.get('token') || req.headers['x-ex-dev-token'] || '';
+      if (!safeEqual(supplied, token)) {
+        logger('[ex-dev] Rejected WS upgrade due to invalid token');
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
+    if (extensionWs && extensionWs !== ws) {
+      try {
+        extensionWs.close(1000, 'Replaced by newer extension connection');
+      } catch {
+        // ignore
+      }
+    }
+    extensionWs = ws;
+    connectedAt = new Date().toISOString();
+    extensionInfo = { connected: true };
+    logger('[ex-dev] Chrome extension WebSocket connected');
+    notifyExtensionConnected();
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'hello') {
+        if (token && !safeEqual(msg.token || '', token)) {
+          ws.close(1008, 'Invalid token');
+          return;
+        }
+        if (allowedExtensionIds && msg.extensionId && !allowedExtensionIds.includes(String(msg.extensionId).toLowerCase())) {
+          ws.close(1008, `Extension ID ${msg.extensionId} is not paired`);
+          return;
+        }
+        extensionInfo = {
+          client: msg.client || 'chrome-extension',
+          version: msg.version || 'unknown',
+          extensionId: msg.extensionId || ''
+        };
+        ws.send(JSON.stringify({ type: 'hello_ack', service: BRIDGE_SERVICE_NAME, version: BRIDGE_VERSION }));
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        return;
+      }
+
+      if (msg.type === 'rpc_result' && msg.id) {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          const err = new Error(msg.error?.message || `Action "${entry.action}" failed`);
+          err.code = msg.error?.code || 'EXTENSION_ERROR';
+          entry.reject(err);
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (extensionWs === ws) {
+        extensionWs = null;
+        extensionInfo = null;
+        connectedAt = null;
+        rejectAllPending('Chrome extension disconnected while request was in flight');
+        logger('[ex-dev] Chrome extension WebSocket disconnected');
+      }
+    });
+
+    ws.on('error', () => {
+      // close handler will clean up
+    });
+  });
+
+  async function start() {
+    return await new Promise((resolve, reject) => {
+      const onError = (err) => reject(err);
+      server.once('error', onError);
+      server.listen(port, host, () => {
+        server.removeListener('error', onError);
+        const actualPort = server.address()?.port ?? port;
+        logger(`[ex-dev] Bridge listening on http://${host}:${actualPort} (ws://${host}:${actualPort}/ws)`);
+        resolve({ host, port: actualPort });
+      });
+    });
+  }
+
+  async function close() {
+    rejectAllPending('Bridge shutting down');
+    for (const w of extensionWaiters.splice(0)) {
+      clearTimeout(w.timer);
+      w.resolve(false);
+    }
+    if (extensionWs) {
+      try { extensionWs.close(1001, 'Server shutting down'); } catch { /* ignore */ }
+      extensionWs = null;
+    }
+    await new Promise((resolve) => wss.close(() => resolve()));
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  return {
+    mode: 'host',
+    start,
+    close,
+    call: callExtension,
+    getStatus,
+    server
+  };
+}
+
+export function createBridgeClient(options = {}) {
+  const host = options.host || DEFAULT_HOST;
+  const port = Number(options.port) || DEFAULT_PORT;
+  const token = options.token || '';
+  const baseUrl = `http://${host}:${port}`;
+
+  async function getStatus() {
+    const resp = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(3000) });
+    if (!resp.ok) {
+      throw new Error(`Bridge health check failed: HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    return { ...data, mode: 'proxy' };
+  }
+
+  async function call(action, params = {}, callOpts = {}) {
+    const timeoutMs = Math.max(1000, Number(callOpts.timeoutMs) || 30000);
+    const headers = { 'content-type': 'application/json' };
+    if (token) headers['x-ex-dev-token'] = token;
+
+    const resp = await fetch(`${baseUrl}/rpc`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action,
+        params,
+        timeoutMs,
+        waitForExtensionMs: callOpts.waitForExtensionMs
+      }),
+      signal: AbortSignal.timeout(timeoutMs + 3000)
+    });
+
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || !data.ok) {
+      const err = new Error(data?.error || `Bridge RPC failed with HTTP ${resp.status}`);
+      err.code = data?.code || 'BRIDGE_PROXY_ERROR';
+      throw err;
+    }
+    return data.result;
+  }
+
+  return {
+    mode: 'proxy',
+    call,
+    getStatus,
+    close: async () => {}
+  };
+}
+
+export async function ensureBridge(options = {}) {
+  const host = options.host || DEFAULT_HOST;
+  const port = Number(options.port) || DEFAULT_PORT;
+  const token = options.token || '';
+  const logger = options.logger || (() => {});
+
+  const bridge = createBridgeServer({
+    host,
+    port,
+    token,
+    allowedExtensionIds: options.allowedExtensionIds,
+    allowAnyExtension: options.allowAnyExtension,
+    logger
+  });
+  try {
+    await bridge.start();
+    return bridge;
+  } catch (err) {
+    if (err && err.code === 'EADDRINUSE') {
+      const client = createBridgeClient({ host, port, token });
+      try {
+        const status = await client.getStatus();
+        if (status && status.service === BRIDGE_SERVICE_NAME) {
+          logger(`[ex-dev] Attached to existing ex-dev bridge at http://${host}:${port}`);
+          return client;
+        }
+      } catch {
+        // Fall through to rethrow original EADDRINUSE with helpful context
+      }
+      throw new Error(`Port ${host}:${port} is already in use by another process (not ex-dev-bridge). Set EX_DEV_PORT to choose another port.`);
+    }
+    throw err;
+  }
+}

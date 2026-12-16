@@ -1,0 +1,18 @@
+{
+  "extName": {
+    "message": "Ex-Dev 本地智能体浏览器桥",
+    "description": "Extension display name"
+  },
+  "extShortName": {
+    "message": "Ex-Dev",
+    "description": "Short extension name"
+  },
+  "extDescription": {
+    "message": "面向普通 Chrome 的 MV3 扩展，通过本机 MCP 桥接实现无 CDP 的全动态页面数据提取与交互操作。",
+    "description": "Extension description"
+  },
+  "actionTitle": {
+    "message": "Ex-Dev 本地桥接状态与配置",
+    "description": "Browser action tooltip"
+  }
+}

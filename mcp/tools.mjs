@@ -1,0 +1,436 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+
+const targetFields = {
+  tabId: z.number().int().optional().describe('Target Chrome tab ID (omit to use currently active tab)'),
+  frameId: z.number().int().optional().describe('Target frame ID (auto-inferred when using ref like f0:e5)'),
+  ref: z.string().optional().describe('Element ref from browser_snapshot or browser_query, e.g. "f0:e12"'),
+  selector: z.string().optional().describe('CSS selector (supports open Shadow DOM piercing and >>> combinator)'),
+  xpath: z.string().optional().describe('XPath expression'),
+  text: z.string().optional().describe('Visible text or accessible label to locate element dynamically'),
+  exact: z.boolean().optional().describe('Exact text match when locating by text'),
+  role: z.string().optional().describe('ARIA/HTML role filter when locating by text (e.g. button, link, textbox, option)'),
+  tag: z.string().optional().describe('Tag name filter when locating by text'),
+  index: z.number().int().min(0).optional().describe('0-based index when multiple elements match'),
+  pierceShadow: z.boolean().optional().describe('Traverse open Shadow DOM (default true)'),
+  allFrames: z.boolean().optional().describe('Auto-probe child iframes if not found in main frame (default true)')
+};
+
+const modifiersSchema = z.object({
+  ctrl: z.boolean().optional(),
+  shift: z.boolean().optional(),
+  alt: z.boolean().optional(),
+  meta: z.boolean().optional()
+}).optional();
+
+function inferMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const map = {
+    '.txt': 'text/plain',
+    '.md': 'text/markdown',
+    '.json': 'application/json',
+    '.csv': 'text/csv',
+    '.html': 'text/html',
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.zip': 'application/zip'
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function okText(data) {
+  return {
+    content: [{
+      type: 'text',
+      text: typeof data === 'string' ? data : JSON.stringify(data, null, 2)
+    }]
+  };
+}
+
+function errText(err) {
+  const msg = err && err.message ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{
+      type: 'text',
+      text: `Error: ${msg}`
+    }]
+  };
+}
+
+async function runTool(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    return errText(err);
+  }
+}
+
+export function registerBrowserTools(server, bridge) {
+  server.tool(
+    'browser_status',
+    'Check ex-dev local bridge and Chrome extension connection status, plus active tab info.',
+    {},
+    async () => runTool(async () => {
+      const bridgeStatus = await bridge.getStatus();
+      let extStatus = null;
+      if (bridgeStatus.extensionConnected) {
+        try {
+          extStatus = await bridge.call('status', {}, { timeoutMs: 5000, waitForExtensionMs: 0 });
+        } catch {
+          extStatus = null;
+        }
+      }
+      return okText({ bridge: bridgeStatus, extension: extStatus });
+    })
+  );
+
+  server.tool(
+    'browser_list_tabs',
+    'List all open Chrome tabs across windows with tabId, title, URL, active state, and status.',
+    {},
+    async () => runTool(async () => okText(await bridge.call('list_tabs', {})))
+  );
+
+  server.tool(
+    'browser_open_tab',
+    'Open a new Chrome tab at the specified URL.',
+    {
+      url: z.string().optional().describe('URL to open (default about:blank)'),
+      active: z.boolean().optional().describe('Focus the new tab immediately (default true)'),
+      waitUntil: z.enum(['complete', 'none']).optional().describe('Wait until tab finishes loading (default complete)'),
+      timeoutMs: z.number().int().optional().describe('Navigation wait timeout in ms (default 15000)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('open_tab', args, {
+      timeoutMs: (args.timeoutMs || 15000) + 5000
+    })))
+  );
+
+  server.tool(
+    'browser_activate_tab',
+    'Switch to and focus a specific Chrome tab by tabId.',
+    {
+      tabId: z.number().int().describe('Chrome tab ID to activate'),
+      focusWindow: z.boolean().optional().describe('Also bring its browser window to foreground (default true)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('activate_tab', args)))
+  );
+
+  server.tool(
+    'browser_close_tab',
+    'Close a Chrome tab by tabId (or the active tab if omitted).',
+    {
+      tabId: z.number().int().optional().describe('Chrome tab ID to close')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('close_tab', args)))
+  );
+
+  server.tool(
+    'browser_navigate',
+    'Navigate a tab to a URL, reload it, or go back/forward in history.',
+    {
+      tabId: z.number().int().optional().describe('Target Chrome tab ID (default active tab)'),
+      type: z.enum(['url', 'reload', 'back', 'forward']).optional().describe('Navigation action (defaults to url if url is given, else reload)'),
+      url: z.string().optional().describe('Target URL when type is url'),
+      ignoreCache: z.boolean().optional().describe('Bypass cache when reloading'),
+      waitUntil: z.enum(['complete', 'none']).optional().describe('Wait for page load completion (default complete)'),
+      timeoutMs: z.number().int().optional().describe('Load wait timeout in ms (default 15000)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('navigate', args, {
+      timeoutMs: (args.timeoutMs || 15000) + 5000
+    })))
+  );
+
+  server.tool(
+    'browser_snapshot',
+    'Capture a dynamic interactive snapshot of the current page across main frame, iframes, and open Shadow DOM. Returns element refs (e.g. f0:e12), active overlays/modals/dropdowns, labels, values, roles, and bounding rects.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Restrict snapshot to a specific frameId'),
+      allFrames: z.boolean().optional().describe('Include all accessible iframes (default true)'),
+      rootSelector: z.string().optional().describe('Optional CSS selector to scope snapshot to a specific container/modal/table'),
+      maxElements: z.number().int().min(10).max(2000).optional().describe('Max interactive elements per frame (default 250)'),
+      visibleOnly: z.boolean().optional().describe('Only include visible elements (default true)'),
+      pierceShadow: z.boolean().optional().describe('Traverse open Shadow DOM (default true)'),
+      includeTextOutline: z.boolean().optional().describe('Also include a compact visible text outline'),
+      maxTextChars: z.number().int().optional().describe('Max chars for textOutline (default 4000)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('snapshot', args)))
+  );
+
+  server.tool(
+    'browser_get_page_data',
+    'Extract complete structured data from the page (and iframes/Shadow DOM): paginated full visible text, markdown outline, all forms/controls/options, all tables/grids, links, images, open overlays/popups, and optional paginated raw HTML.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Restrict extraction to a specific frameId'),
+      allFrames: z.boolean().optional().describe('Include accessible iframes (default true)'),
+      selector: z.string().optional().describe('Optional CSS selector to scope extraction to a region'),
+      sections: z.array(z.enum(['meta', 'text', 'markdown', 'forms', 'tables', 'links', 'images', 'overlays', 'html']))
+        .optional()
+        .describe('Data sections to include (default: meta, text, forms, tables, links, overlays)'),
+      offset: z.number().int().min(0).optional().describe('Character offset for paginating long text/markdown (default 0)'),
+      maxChars: z.number().int().min(500).max(200000).optional().describe('Max chars returned for text/markdown per call (default 20000)'),
+      includeHtml: z.boolean().optional().describe('Include raw outerHTML (paginated by htmlOffset/maxHtmlChars)'),
+      htmlOffset: z.number().int().min(0).optional().describe('Character offset for raw HTML pagination'),
+      maxHtmlChars: z.number().int().min(500).max(300000).optional().describe('Max chars returned for raw HTML (default 30000)'),
+      maxTableRows: z.number().int().min(1).max(5000).optional().describe('Max rows per table (default 200)'),
+      maxLinks: z.number().int().min(1).max(1000).optional().describe('Max links to return (default 200)'),
+      maxImages: z.number().int().min(1).max(500).optional().describe('Max images to return (default 100)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('get_page_data', args)))
+  );
+
+  server.tool(
+    'browser_query',
+    'Dynamically query elements across main frame, iframes, and open Shadow DOM by CSS selector, XPath, text, or ARIA role. Returns fresh element refs, attributes, values, text, and geometry.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Restrict query to a specific frameId'),
+      allFrames: z.boolean().optional().describe('Query across all accessible frames (default true)'),
+      selector: z.string().optional().describe('CSS selector (supports >>> shadow piercing)'),
+      xpath: z.string().optional().describe('XPath expression'),
+      text: z.string().optional().describe('Text or accessible label to search'),
+      exact: z.boolean().optional().describe('Exact text match'),
+      role: z.string().optional().describe('ARIA/HTML role filter'),
+      tag: z.string().optional().describe('Tag name filter'),
+      visibleOnly: z.boolean().optional().describe('Only return visible elements (default false)'),
+      pierceShadow: z.boolean().optional().describe('Search inside open Shadow DOM (default true)'),
+      includeHtml: z.boolean().optional().describe('Include truncated outerHTML for each match'),
+      maxResults: z.number().int().min(1).max(500).optional().describe('Max matches per frame (default 50)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('query', args)))
+  );
+
+  server.tool(
+    'browser_click',
+    'Click, double-click, or right-click any element by ref, CSS selector, XPath, visible text, or viewport coordinates (x, y). Reports URL changes and newly opened popups/modals/dropdowns.',
+    {
+      ...targetFields,
+      x: z.number().optional().describe('Viewport X coordinate (when clicking by coordinates)'),
+      y: z.number().optional().describe('Viewport Y coordinate (when clicking by coordinates)'),
+      button: z.enum(['left', 'right', 'middle']).optional().describe('Mouse button (default left)'),
+      clickCount: z.union([z.literal(1), z.literal(2)]).optional().describe('1 for single click, 2 for double click'),
+      modifiers: modifiersSchema,
+      scrollIntoView: z.boolean().optional().describe('Scroll target into view before clicking (default true)'),
+      waitAfterMs: z.number().int().min(0).max(5000).optional().describe('Wait ms after click to detect dynamic popups/navigation (default 120)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('click', args)))
+  );
+
+  server.tool(
+    'browser_fill',
+    'Fill, type character-by-character, or append text into any <input>, <textarea>, or contenteditable element (compatible with React/Vue controlled inputs).',
+    {
+      ...targetFields,
+      value: z.string().describe('Text value to enter'),
+      mode: z.enum(['set', 'type', 'append']).optional().describe('set=fast native set (default), type=char-by-char key events for autocomplete, append=keep existing text'),
+      clear: z.boolean().optional().describe('Clear existing text before entering value (default true for set/type)'),
+      delayMs: z.number().int().min(0).max(200).optional().describe('Per-character delay in ms when mode=type'),
+      pressEnter: z.boolean().optional().describe('Press Enter after entering value'),
+      blur: z.boolean().optional().describe('Blur element after entering value')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('fill', args)))
+  );
+
+  server.tool(
+    'browser_select',
+    'Select option(s) on BOTH native <select> elements AND dynamic custom dropdowns, searchable comboboxes, cascaders, or popup-pickers (automatically clicks trigger, waits for mounted popup options, and clicks matching option path).',
+    {
+      ...targetFields,
+      optionText: z.string().optional().describe('Option text to pick (works for both native <select> and dynamic custom dropdowns)'),
+      optionPath: z.array(z.string()).optional().describe('Ordered multi-level option texts for cascaders or nested menus, e.g. ["广东省", "广州市", "天河区"]'),
+      value: z.string().optional().describe('Option value attribute for native <select> (or fallback text)'),
+      values: z.array(z.string()).optional().describe('Multiple values for <select multiple>'),
+      label: z.string().optional().describe('Alias for optionText'),
+      optionIndex: z.number().int().min(0).optional().describe('0-based option index for native <select>'),
+      searchText: z.string().optional().describe('Optional filter text to type into searchable custom dropdowns after opening'),
+      forceDynamic: z.boolean().optional().describe('Force click-and-pick dynamic popup flow even if a hidden <select> exists inside'),
+      timeoutMs: z.number().int().min(500).max(15000).optional().describe('Wait timeout per popup level in ms (default 4000)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('select', args, {
+      timeoutMs: Math.max(15000, ((args.timeoutMs || 4000) * Math.max(1, args.optionPath?.length || 1)) + 5000)
+    })))
+  );
+
+  server.tool(
+    'browser_check',
+    'Idempotently check or uncheck a checkbox, radio button, or ARIA switch.',
+    {
+      ...targetFields,
+      checked: z.boolean().optional().describe('Desired checked state (default true)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('check', args)))
+  );
+
+  server.tool(
+    'browser_hover',
+    'Hover mouse pointer over an element or coordinates to reveal tooltips, hover menus, or cascading submenus.',
+    {
+      ...targetFields,
+      x: z.number().optional().describe('Viewport X coordinate'),
+      y: z.number().optional().describe('Viewport Y coordinate'),
+      scrollIntoView: z.boolean().optional().describe('Scroll into view before hovering (default true)'),
+      waitAfterMs: z.number().int().min(0).max(3000).optional().describe('Wait ms after hover to capture revealed overlays (default 150)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('hover', args)))
+  );
+
+  server.tool(
+    'browser_press_key',
+    'Send a keyboard key press (Enter, Escape, Tab, ArrowDown, Backspace, Space, letters, shortcuts) to a target element or the currently focused element.',
+    {
+      ...targetFields,
+      key: z.string().describe('Key name, e.g. "Enter", "Escape", "Tab", "ArrowDown", "Backspace", "a"'),
+      modifiers: modifiersSchema,
+      waitAfterMs: z.number().int().min(0).max(3000).optional().describe('Wait ms after key press (default 80)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('press_key', args)))
+  );
+
+  server.tool(
+    'browser_scroll',
+    'Scroll the page or a specific scrollable container by direction, pixel delta, top/bottom, or scroll a target element into view.',
+    {
+      ...targetFields,
+      intoView: z.boolean().optional().describe('When true and a target is specified, scroll that target element into view instead of scrolling inside it'),
+      direction: z.enum(['up', 'down', 'left', 'right']).optional().describe('Scroll direction (default down)'),
+      amount: z.number().min(0.05).max(10).optional().describe('Fraction of viewport/container size to scroll (default 0.75)'),
+      deltaX: z.number().optional().describe('Explicit horizontal pixel delta'),
+      deltaY: z.number().optional().describe('Explicit vertical pixel delta'),
+      position: z.enum(['top', 'bottom']).optional().describe('Jump directly to top or bottom'),
+      smooth: z.boolean().optional().describe('Use smooth scrolling (default false)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('scroll', args)))
+  );
+
+  server.tool(
+    'browser_drag',
+    'Drag and drop from a source element/point to a target element/point (dispatches both pointer/mouse and HTML5 DragEvent sequences).',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Target frame ID'),
+      sourceRef: z.string().optional().describe('Source element ref'),
+      sourceSelector: z.string().optional().describe('Source CSS selector'),
+      sourceXpath: z.string().optional().describe('Source XPath'),
+      sourceText: z.string().optional().describe('Source element text'),
+      fromX: z.number().optional().describe('Source viewport X coordinate'),
+      fromY: z.number().optional().describe('Source viewport Y coordinate'),
+      targetRef: z.string().optional().describe('Drop target element ref'),
+      targetSelector: z.string().optional().describe('Drop target CSS selector'),
+      targetXpath: z.string().optional().describe('Drop target XPath'),
+      targetText: z.string().optional().describe('Drop target element text'),
+      toX: z.number().optional().describe('Drop target viewport X coordinate'),
+      toY: z.number().optional().describe('Drop target viewport Y coordinate'),
+      steps: z.number().int().min(2).max(20).optional().describe('Intermediate pointer move steps (default 6)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('drag', args)))
+  );
+
+  server.tool(
+    'browser_upload_file',
+    'Attach one or more local files to an <input type="file"> element via DataTransfer without OS file dialog interaction.',
+    {
+      ...targetFields,
+      filePaths: z.array(z.string().min(1)).min(1).describe('Absolute local file paths to attach to the file input')
+    },
+    async (args) => runTool(async () => {
+      const files = [];
+      for (const fp of args.filePaths) {
+        const buf = await fs.readFile(fp);
+        files.push({
+          name: path.basename(fp),
+          mimeType: inferMimeType(fp),
+          base64: buf.toString('base64')
+        });
+      }
+      const { filePaths: _ignored, ...rest } = args;
+      return okText(await bridge.call('upload_file', { ...rest, files }, { timeoutMs: 30000 }));
+    })
+  );
+
+  server.tool(
+    'browser_wait',
+    'Wait dynamically for a CSS selector state, visible/hidden text, URL match, DOM mutation stability, or a fixed delay.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Target frame ID (default 0)'),
+      selector: z.string().optional().describe('CSS selector to wait for'),
+      state: z.enum(['visible', 'attached', 'hidden', 'detached']).optional().describe('Target selector/text state (default visible)'),
+      text: z.string().optional().describe('Text to wait to appear or disappear'),
+      exact: z.boolean().optional().describe('Exact text match'),
+      urlContains: z.string().optional().describe('Wait until current URL contains this substring'),
+      urlRegex: z.string().optional().describe('Wait until current URL matches this RegExp'),
+      domStableMs: z.number().int().min(100).max(10000).optional().describe('Wait until DOM mutations stay quiet for N ms (ideal for SPA loading)'),
+      ms: z.number().int().min(0).max(30000).optional().describe('Simple fixed delay in ms'),
+      timeoutMs: z.number().int().min(100).max(60000).optional().describe('Max wait timeout in ms (default 10000)')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('wait', args, {
+      timeoutMs: (args.timeoutMs || 10000) + 5000
+    })))
+  );
+
+  server.tool(
+    'browser_screenshot',
+    'Capture a screenshot of the visible viewport of the target Chrome tab. Returns an image content block and optionally saves to disk.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      format: z.enum(['png', 'jpeg']).optional().describe('Image format (default png)'),
+      quality: z.number().int().min(1).max(100).optional().describe('JPEG quality 1-100 (only for jpeg)'),
+      activateIfNeeded: z.boolean().optional().describe('Activate target tab if it is not currently visible (default true)'),
+      savePath: z.string().optional().describe('Optional absolute path to save the screenshot file')
+    },
+    async (args) => runTool(async () => {
+      const result = await bridge.call('screenshot', args, { timeoutMs: 15000 });
+      let savedTo = null;
+      if (args.savePath) {
+        await fs.mkdir(path.dirname(args.savePath), { recursive: true });
+        await fs.writeFile(args.savePath, Buffer.from(result.base64, 'base64'));
+        savedTo = args.savePath;
+      }
+      return {
+        content: [
+          {
+            type: 'image',
+            data: result.base64,
+            mimeType: result.mimeType
+          },
+          {
+            type: 'text',
+            text: JSON.stringify({
+              tabId: result.tabId,
+              title: result.title,
+              url: result.url,
+              mimeType: result.mimeType,
+              savedTo
+            }, null, 2)
+          }
+        ]
+      };
+    })
+  );
+
+  server.tool(
+    'browser_storage',
+    'Inspect page runtime state (viewport, scroll, active element) or read/write localStorage, sessionStorage, and non-HttpOnly cookies.',
+    {
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
+      frameId: z.number().int().optional().describe('Target frame ID (default 0)'),
+      area: z.enum(['state', 'local', 'session', 'cookies']).optional().describe('Target area (default state)'),
+      operation: z.enum(['get', 'set', 'remove', 'clear']).optional().describe('Operation for local/session/cookies (default get)'),
+      key: z.string().optional().describe('Storage or cookie key'),
+      value: z.string().optional().describe('Value when operation=set')
+    },
+    async (args) => runTool(async () => okText(await bridge.call('storage', args)))
+  );
+}

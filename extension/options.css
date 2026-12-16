@@ -1,0 +1,23 @@
+body {
+  width: 100%;
+  min-width: 420px;
+  max-width: 560px;
+  margin: 0 auto;
+}
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  gap: 6px 8px;
+  font-size: 12px;
+}
+
+.meta-key {
+  color: #64748b;
+}
+
+.meta-val {
+  color: #0f172a;
+  font-family: Consolas, monospace;
+  word-break: break-all;
+}

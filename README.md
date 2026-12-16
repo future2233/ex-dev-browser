@@ -1,0 +1,203 @@
+# ex-dev-browser — 本机 Chrome MV3 扩展 + MCP 浏览器操作桥
+
+面向**普通 Google Chrome（116+）** 与 **本机 Agent / Agent Harness** 的轻量级浏览器扩展 + MCP 工具集。通过 Chrome Manifest V3 标准扩展能力与本机 WebSocket/HTTP 桥接，实现**无 CDP、无工作台、免规则预配置**的全动态页面数据提取与全类型页面交互。
+
+---
+
+## 核心特性
+
+- **零 CDP / 零工作台依赖**：基于标准 Chrome MV3 API（`tabs` / `activeTab` / `scripting` / `alarms` / `storage` / `webNavigation`）与 Content Script Isolated World，不开启 `--remote-debugging-port`，不占用 `9222`，不含 `debugger` 权限，可直接装在日常 Chrome 中复用已有标签页与登录态。
+- **固定公钥 ID 免配置自动配对**：扩展内嵌固定 RSA-2048 公钥（固定扩展 ID：`gnojeeekamejlghchhoghkenekifecpa`），本地 Bridge 默认锁定该扩展 ID 白名单自动配对，用户装好即连，无需手动填写 Token，同时拦截普通网页（防 CSWSH）与第三方扩展的未授权连接。
+- **全动态模式与完整数据提取**：不依赖固定场景或字段白名单；自动扫描主文档、多层级 `iframe` 与 open Shadow DOM，分配跨帧引用 `ref`（如 `f0:e12`），支持分页完整提取全文、Markdown 结构、全量表单与选项、全部表格（`<table>` / ARIA Grid）、链接/图片、当前打开的弹窗/下拉/抽屉浮层及原始 HTML。
+- **全类型页面交互**：不仅覆盖原生 `<select>` 与异步自定义下拉/搜索下拉/多级级联（`optionPath`），还完整覆盖点击（单击/双击/右键/组合键/坐标）、输入（`set`/逐字 `type`/`append`，兼容 React/Vue 受控组件与 `contenteditable`）、复选框/Switch 幂等勾选、悬停捕获菜单、键盘按键、容器与整页滚动、Pointer+HTML5 拖拽、本机文件 `DataTransfer` 上传、动态等待（选择器/文本/URL/DOM 稳定静默窗口）及可见视口截图。
+- **多 Agent 并发复用（Leader/Follower 自动降级）**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge；若已有其他 MCP 实例或独立 Bridge 占用该端口，后续实例会自动切为代理模式复用同一条扩展连接，支持多个本机 Agent / Harness 并发调用不冲突。
+
+---
+
+## 整体架构
+
+```mermaid
+flowchart LR
+  A["本机 Agent / IDE / Agent Harness"] -->|"MCP stdio"| M["mcp/index.mjs (21 个 browser_* 工具)"]
+  H["自定义 Harness / 脚本"] -->|"HTTP POST /rpc"| B["mcp/bridge.mjs (127.0.0.1:19366)"]
+  M -->|"Host 模式直连 / Proxy 模式转发"| B
+  B <-->|"WS /ws (Origin=固定扩展ID校验 + 20s心跳)"| BG["extension/background.js (MV3 Service Worker)"]
+  BG <-->|"chrome.tabs / scripting / webNavigation"| CS["extension/content.js (全帧 + Shadow DOM 引擎)"]
+```
+
+---
+
+## 目录结构
+
+```text
+ex-dev/
+├── extension/                  # Chrome MV3 扩展源码（支持免构建加载或打包 CRX3）
+│   ├── manifest.json           # 标准 MV3 清单（固定公钥 key、i18n、strict CSP、min Chrome 116）
+│   ├── _locales/               # 中/英双语本地化（zh_CN / en）
+│   ├── background.js           # Service Worker：WS 自动重连保活、多帧聚合、标签页与截图调度
+│   ├── content.js              # 动态 DOM / open Shadow DOM 采集与全类型交互引擎
+│   ├── popup.html/css/js       # 简洁弹窗：配对状态、扩展 ID、一键启停、折叠高级设置与操作日志
+│   ├── options.html/css/js     # 完整选项页：连接参数、扩展元信息、恢复默认与审计日志
+│   └── icons/                  # 16 / 32 / 48 / 128 标准 PNG 图标
+├── mcp/
+│   ├── index.mjs               # MCP stdio 服务入口（自动 Host/Proxy 模式）
+│   ├── bridge.mjs              # 本机 WS + HTTP(/health, /rpc) 桥接与安全校验层
+│   ├── tools.mjs               # 21 个 MCP 工具注册与 zod Schema
+│   ├── pinned-extension.json   # Bridge 默认信任的固定扩展 ID
+│   └── standalone-bridge.mjs   # 可选独立常驻 Bridge 入口
+├── scripts/
+│   └── pack-crx.mjs            # MV3 规范校验 + 纯 Node CRX3 / ZIP / 解压包一键打包脚本
+├── tests/
+│   ├── dom-engine.test.mjs     # 动态采集、Shadow DOM、异步多级下拉与全类型交互测试
+│   ├── bridge-and-mcp.test.mjs # Origin/扩展 ID/Token 防护、多端代理、MCP stdio 端到端测试
+│   └── crx-pack.test.mjs       # MV3 规范、CRX3 RSA-SHA256 验签与固定扩展 ID 测试
+├── dist/                       # 构建产物目录（已 .gitignore）：.crx / .zip / 解压版 extension/
+├── .keys/                      # 本地 RSA-2048 签名私钥（已 .gitignore，严禁提交）
+└── package.json
+```
+
+---
+
+## 快速上手
+
+### 1. 环境要求与安装依赖
+- **Node.js**：`>= 20.0.0`（推荐 Node 22）
+- **浏览器**：Google Chrome `116+`（或其他支持 MV3 的 Chromium 内核浏览器）
+
+```bash
+npm install
+npm run pack:crx
+```
+
+执行 `npm run pack:crx` 后，会在 `dist/` 生成：
+- `dist/extension/`：已写入固定公钥 `key` 的纯净解压加载目录
+- `dist/ex-dev-extension-v<version>.crx`：标准 CRX3 安装包（RSA-2048 签名）
+- `dist/ex-dev-extension-v<version>.zip`：标准 ZIP 归档（已自动剔除 `manifest.json` 中的 `key`，符合应用商店规范）
+
+### 2. 在 Chrome 中安装扩展
+
+- **方式 A：解压目录加载（Windows 正式版 Chrome 本机使用推荐）**
+  1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
+  2. 点击 **加载已解压的扩展程序**，选择 `dist/extension`（或直接选择 `extension`）。
+  3. 加载后扩展 ID 自动固定为 `gnojeeekamejlghchhoghkenekifecpa`，无需任何手动配置；已打开的旧标签页无需刷新，首次调用会自动按需注入脚本。
+- **方式 B：CRX3 安装包（企业组策略 / 定制 Chromium）**
+  - 通过企业组策略 `ExtensionInstallForcelist` / `ExtensionSettings` 或支持离线 `.crx` 的浏览器直接安装 `dist/ex-dev-extension-v<version>.crx`。
+  > **说明**：Windows 正式版 Chrome 出于商店来源校验策略，会自动禁用手动拖入的非商店自签名 `.crx`（提示“Chrome 无法验证此扩展程序的来源”），个人本机使用请直接采用方式 A。
+- **方式 C：Chrome Web Store（Unlisted 私有链接分发）**
+  - 上传 `dist/ex-dev-extension-v<version>.zip` 至 Chrome Web Store 并设置为不公开列出。
+
+### 3. 接入 MCP 客户端 / Agent Harness
+
+在你的 MCP 配置文件（如 `~/.gemini/config/mcp_config.json`、Claude/Codex/自定义 Agent Harness 配置）中加入：
+
+```json
+{
+  "mcpServers": {
+    "ex-dev-browser": {
+      "command": "node",
+      "args": [
+        "<你的项目绝对路径>/mcp/index.mjs",
+        "--port",
+        "19366"
+      ]
+    }
+  }
+}
+```
+
+MCP 启动后，扩展右上角图标变为绿色 **`ON`** 即表示已自动配对连通。
+
+### 4. 非 MCP 本机 Agent Harness 直接 HTTP 调用（可选）
+
+如果本机底座希望直接发 HTTP JSON 请求（无需 MCP stdio）：
+
+```bash
+# 可选：独立启动常驻 Bridge（若 MCP 已运行则直接复用同一端口，无需重复启动）
+npm run bridge
+```
+
+```bash
+# 健康与连接状态检查
+curl http://127.0.0.1:19366/health
+
+# 直接执行任意浏览器动作（action 与 MCP 工具一一对应）
+curl -X POST http://127.0.0.1:19366/rpc \
+  -H "Content-Type: application/json" \
+  -d '{"action":"get_page_data","params":{"sections":["meta","text","forms","tables","links","overlays"]}}'
+```
+
+---
+
+## 全部 21 个 MCP 工具一览
+
+| 分类 | 工具名 | 核心能力 |
+| :--- | :--- | :--- |
+| **连接与标签页** | `browser_status` | 查看 Bridge 模式（`host`/`proxy`）、配对策略、扩展连接状态与当前活动标签页 |
+| | `browser_list_tabs` | 列出所有窗口的 Chrome 标签页（`tabId` / 窗口 / 标题 / URL / 激活状态） |
+| | `browser_open_tab` | 打开新标签页，可选等待加载完成 |
+| | `browser_activate_tab` | 切换并聚焦指定 `tabId` 及其窗口 |
+| | `browser_close_tab` | 关闭指定或当前标签页 |
+| | `browser_navigate` | 跳转 URL、刷新（支持 `ignoreCache`）、后退、前进 |
+| **动态感知与完整取数** | `browser_snapshot` | 动态扫描主文档 + `iframe` + open Shadow DOM，分配跨帧 `ref`（如 `f0:e12`），置顶列出当前打开的弹窗/下拉/菜单 |
+| | `browser_get_page_data` | 完整提取页面数据：分页全文 `text`、结构化 `markdown`、全量 `forms`（含选项）、全部 `tables`/ARIA Grid、`links`、`images`、`overlays`、可选分页原始 `html` |
+| | `browser_query` | 按 CSS（支持 `>>>` 穿透 Shadow DOM）、XPath、文本或 ARIA Role 动态查询跨帧元素 |
+| | `browser_screenshot` | 截取可见视口（返回 MCP 图像块，并支持 `savePath` 落盘） |
+| | `browser_storage` | 读取视口/滚动/焦点运行态，或读写 `localStorage` / `sessionStorage` / 非 HttpOnly Cookie |
+| **全类型页面交互** | `browser_click` | 单击/双击/右键/组合键点击（支持 `ref` / CSS / XPath / 文本 / 坐标），自动回报 URL 变化与新弹出的浮层 |
+| | `browser_fill` | `set` / 逐字 `type` / `append` 输入，兼容 React/Vue 受控组件、`textarea`、`contenteditable` 与外层容器自动定位 |
+| | `browser_select` | 同时支持原生 `<select>` 与动态自定义下拉/搜索下拉/多级级联（`optionPath`）/弹窗选择器 |
+| | `browser_check` | 幂等勾选或取消复选框、单选框与 ARIA Switch |
+| | `browser_hover` | 鼠标悬停，触发并捕获浮出的 Tooltip / 悬停菜单 / 二级菜单 |
+| | `browser_press_key` | 发送键盘按键与组合快捷键（`Enter` / `Escape` / `Tab` / 方向键 / `Ctrl+...`） |
+| | `browser_scroll` | 滚动整页或指定容器（方向/像素/顶部/底部），或滚动元素至视口内，返回 `atTop`/`atBottom` |
+| | `browser_drag` | 拖拽操作（同时派发 Pointer/Mouse 插值事件与 HTML5 DragEvent） |
+| | `browser_upload_file` | 从本机读取文件并通过 `DataTransfer` 注入 `<input type="file">`，无需系统文件对话框 |
+| | `browser_wait` | 动态等待选择器状态、文本出现/消失、URL 匹配、DOM 静默稳定（`domStableMs`）或延时 |
+
+### 典型动态交互链路示例
+
+1. `browser_snapshot` → 获取当前页面可交互元素 `ref` 与已打开浮层；
+2. `browser_fill({ ref: "f0:e4", value: "关键词", mode: "type" })` → 触发实时联想；
+3. `browser_select({ ref: "f0:e7", optionPath: ["广东省", "广州市", "天河区"] })` → 自动展开并逐级点选异步级联浮层；
+4. `browser_click({ ref: "f0:e12" })` → 提交并立即获知新弹窗或 URL 变化；
+5. `browser_get_page_data({ sections: ["text", "tables", "forms"], offset: 0, maxChars: 20000 })` → 若 `hasMore: true`，按 `nextOffset` 续读实现 100% 完整取数。
+
+---
+
+## 环境变量与高级配置
+
+| 环境变量 / CLI 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `EX_DEV_HOST` / `--host` | `127.0.0.1` | 本地 Bridge 监听地址（默认仅回环） |
+| `EX_DEV_PORT` / `--port` | `19366` | 本地 Bridge WS/HTTP 端口 |
+| `EX_DEV_TOKEN` / `--token` | 空（走固定扩展 ID 配对） | 可选附加共享口令；设置后需在扩展“高级设置”填入相同 Token |
+| `EX_DEV_ALLOWED_EXTENSION_IDS` | `mcp/pinned-extension.json` | 逗号分隔的允许扩展 ID 白名单（多签名键场景） |
+| `EX_DEV_ALLOW_ANY_EXTENSION` | 未开启 | 设为 `1` 时放开任意 `chrome-extension://` 来源（仅限本地调试） |
+
+---
+
+## 本地安全与仓库提交纪律
+
+1. **回环隔离与防 CSWSH**：Bridge 仅绑定 `127.0.0.1`，WS 升级与 HTTP `/rpc` 均严格校验 `Origin`，拒绝普通网页与未配对扩展 ID 的请求（返回 `403`）。
+2. **私钥与构建产物严禁入库**：`.keys/*.pem`、`dist/`、`*.crx`、`*.zip`、`node_modules/` 均已写入 `.gitignore`。
+   - `extension/manifest.json` 中的 `"key"` 与 `mcp/pinned-extension.json` 中的 `extensionId` 均为**公开信息（公钥/摘要）**，可安全入库以保证团队内扩展 ID 一致；
+   - **签名私钥 `.keys/ex-dev.pem` 须离线妥善保管**（如需重新签发同一 ID 的 `.crx`，复用原 `.pem` 执行 `npm run pack:crx -- --key <path-to-pem>` 即可）。
+3. **跨平台换行**：通过 `.gitattributes` 锁定源码为 `LF`，PNG/CRX/ZIP 为 `binary`。
+
+---
+
+## 开发、打包与验证命令
+
+```bash
+# 全量语法检查 + 单元测试 + MCP stdio 端到端测试 + CRX3 验签测试
+npm run verify
+
+# 仅运行测试套件
+npm test
+
+# 重新校验并生成 dist/extension、CRX3 与 ZIP
+npm run pack:crx
+
+# 指定已有私钥打包（保持固定扩展 ID）
+node ./scripts/pack-crx.mjs --key /path/to/ex-dev.pem
+```

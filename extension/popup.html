@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ex-Dev Agent Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="title-wrap">
+        <span id="statusDot" class="dot disconnected"></span>
+        <div>
+          <h1>Ex-Dev Bridge</h1>
+          <p id="statusText" class="subtitle">未连接</p>
+        </div>
+      </div>
+      <label class="switch" title="启用/暂停本地桥接">
+        <input type="checkbox" id="enabledToggle" checked />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card compact">
+      <div class="pair-row">
+        <span class="pair-label">配对扩展 ID</span>
+        <span id="extIdBadge" class="pair-id">-</span>
+      </div>
+      <div class="actions">
+        <button id="reconnectBtn" class="btn primary">立即重连</button>
+        <button id="optionsBtn" class="btn">完整选项</button>
+      </div>
+    </section>
+
+    <details class="card advanced">
+      <summary>高级连接设置（默认自动配对，一般无需修改）</summary>
+      <div class="advanced-body">
+        <div class="field-row">
+          <label for="hostInput">地址</label>
+          <input id="hostInput" type="text" value="127.0.0.1" placeholder="127.0.0.1" />
+        </div>
+        <div class="field-row">
+          <label for="portInput">端口</label>
+          <input id="portInput" type="number" min="1024" max="65535" value="19366" />
+        </div>
+        <div class="field-row">
+          <label for="tokenInput">Token</label>
+          <input id="tokenInput" type="password" placeholder="可选（留空走公钥 ID 自动配对）" />
+        </div>
+        <div class="actions">
+          <button id="saveBtn" class="btn primary">保存并重连</button>
+        </div>
+        <p id="feedback" class="feedback"></p>
+      </div>
+    </details>
+
+    <section class="card">
+      <div class="section-header">
+        <span>最近调用记录</span>
+        <button id="clearLogsBtn" class="link-btn">清空</button>
+      </div>
+      <ul id="logsList" class="logs">
+        <li class="empty">暂无调用记录</li>
+      </ul>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.keys/
+*.log
+.local/
+*.pem
+*.crx
+*.key
+*.zip
+.DS_Store
+Thumbs.db
