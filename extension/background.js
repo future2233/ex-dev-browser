@@ -116,6 +116,40 @@ async function keepTabAwake(tabId) {
   }
 }
 
+function swSleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function getWindowOcclusionMeta(tab, visibilityState) {
+  let windowState = 'unknown';
+  let windowFocused = false;
+  try {
+    if (typeof tab.windowId === 'number' && chrome.windows && chrome.windows.get) {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win) {
+        windowState = win.state || 'normal';
+        windowFocused = Boolean(win.focused);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const vis = visibilityState || 'unknown';
+  const likelyOccluded = Boolean(vis === 'hidden' && (windowState === 'minimized' || tab.active));
+  const out = {
+    windowState,
+    windowFocused,
+    visibilityState: vis,
+    likelyOccluded
+  };
+  if (likelyOccluded) {
+    out.occlusionHint = windowState === 'minimized'
+      ? 'Chrome window is minimized; Canvas/rAF rendering is paused until restored.'
+      : 'Chrome window appears occluded by another window (Windows Native Window Occlusion), which pauses Canvas/rAF rendering. Launch Chrome with --disable-backgrounding-occluded-windows or expose part of the Chrome window.';
+  }
+  return out;
+}
+
 async function ensureWorkerWindow(initialUrl = 'about:blank') {
   if (typeof workerWindowId === 'number') {
     try {
@@ -483,7 +517,7 @@ function prefixFrameRefs(value, frameId) {
   for (const [k, v] of Object.entries(value)) {
     if ((k === 'ref' || k === 'activeElementRef') && typeof v === 'string') {
       out[k] = tag(v);
-    } else if (k === 'interactiveRefs' && Array.isArray(v)) {
+    } else if ((k === 'interactiveRefs' || k === '_beforeOverlayRefs') && Array.isArray(v)) {
       out[k] = v.map(tag);
     } else if (v && typeof v === 'object') {
       out[k] = prefixFrameRefs(v, frameId);
@@ -546,6 +580,7 @@ async function handleMultiFrameObservation(tab, action, params) {
   const subframes = frameResults.filter((f) => f !== main);
 
   if (action === 'snapshot') {
+    const occlusion = await getWindowOcclusionMeta(tab, main.data.visibilityState);
     return {
       tabId: tab.id,
       windowId: tab.windowId,
@@ -553,6 +588,7 @@ async function handleMultiFrameObservation(tab, action, params) {
       tabUrl: tab.url,
       frameId: main.frameId,
       ...main.data,
+      ...occlusion,
       subframes: subframes.map((sf) => ({
         frameId: sf.frameId,
         parentFrameId: sf.parentFrameId,
@@ -573,6 +609,7 @@ async function handleMultiFrameObservation(tab, action, params) {
   }
 
   if (action === 'get_page_data') {
+    const occlusion = await getWindowOcclusionMeta(tab, main.data.meta?.visibilityState);
     return {
       tabId: tab.id,
       windowId: tab.windowId,
@@ -580,6 +617,7 @@ async function handleMultiFrameObservation(tab, action, params) {
       tabUrl: tab.url,
       frameId: main.frameId,
       ...main.data,
+      ...occlusion,
       subframes: subframes.map((sf) => ({
         frameId: sf.frameId,
         parentFrameId: sf.parentFrameId,
@@ -768,6 +806,182 @@ async function handleConsoleOrNetwork(tab, action, params) {
   return result;
 }
 
+async function handleWaitAction(tab, params = {}) {
+  const timeoutMs = Math.min(60000, Math.max(100, Number(params.timeoutMs) || 10000));
+  const start = Date.now();
+  const hasCondition = Boolean(params.selector || params.text || params.urlContains || params.urlRegex || params.domStableMs);
+
+  // Pure delay runs directly in Service Worker (never throttled by background/occluded tabs)
+  if (typeof params.ms === 'number' && !hasCondition) {
+    const delay = Math.min(30000, Math.max(0, params.ms));
+    await swSleep(delay);
+    return {
+      tabId: tab.id,
+      frameId: typeof params.frameId === 'number' ? params.frameId : 0,
+      waitedMs: Date.now() - start,
+      condition: 'ms',
+      timerSource: 'service-worker'
+    };
+  }
+
+  if (isRestrictedUrl(tab.url)) {
+    throw new Error(`Cannot wait on restricted Chrome page: ${tab.url}`);
+  }
+
+  const frameId = typeof params.frameId === 'number' ? params.frameId : 0;
+
+  // DOM stability wait: MutationObserver runs in page, unthrottled polling runs in Service Worker
+  if (params.domStableMs) {
+    const quietMs = Math.min(10000, Math.max(100, Number(params.domStableMs)));
+    const startResp = await sendToFrame(tab.id, frameId, '__dom_stability_start', {});
+    if (!startResp || !startResp.ok) {
+      throw new Error(startResp?.error || 'Failed to start DOM stability watcher');
+    }
+    const watchId = startResp.data.watchId;
+    try {
+      while (Date.now() - start < timeoutMs) {
+        await swSleep(50);
+        const checkResp = await sendToFrame(tab.id, frameId, '__dom_stability_check', { watchId });
+        if (checkResp && checkResp.ok && checkResp.data.quietMs >= quietMs) {
+          return {
+            tabId: tab.id,
+            frameId,
+            stable: true,
+            waitedMs: Date.now() - start,
+            mutationCount: checkResp.data.mutationCount,
+            condition: 'domStableMs',
+            timerSource: 'service-worker'
+          };
+        }
+      }
+      const err = new Error(`DOM did not stabilize for ${quietMs}ms within ${timeoutMs}ms`);
+      err.code = 'TIMEOUT';
+      throw err;
+    } finally {
+      try {
+        await sendToFrame(tab.id, frameId, '__dom_stability_stop', { watchId });
+      } catch {
+        // ignore if frame navigated away
+      }
+    }
+  }
+
+  // Selector / text / URL condition polling driven by unthrottled Service Worker timer
+  const urlRegex = params.urlRegex ? new RegExp(params.urlRegex) : null;
+  const onlyUrlCondition = Boolean((params.urlContains || params.urlRegex) && !params.selector && !params.text);
+
+  while (Date.now() - start <= timeoutMs) {
+    if (onlyUrlCondition) {
+      try {
+        const curTab = await chrome.tabs.get(tab.id);
+        const curUrl = curTab?.url || '';
+        const okContains = !params.urlContains || curUrl.includes(params.urlContains);
+        const okRegex = !urlRegex || urlRegex.test(curUrl);
+        if (okContains && okRegex) {
+          return {
+            tabId: tab.id,
+            frameId,
+            matched: true,
+            waitedMs: Date.now() - start,
+            url: curUrl,
+            timerSource: 'service-worker'
+          };
+        }
+      } catch {
+        // retry until timeout
+      }
+    } else {
+      try {
+        const checkResp = await sendToFrame(tab.id, frameId, '__check_wait_condition', params);
+        if (checkResp && checkResp.ok && checkResp.data?.matched) {
+          return {
+            tabId: tab.id,
+            frameId,
+            matched: true,
+            waitedMs: Date.now() - start,
+            url: checkResp.data.url || tab.url || '',
+            visibilityState: checkResp.data.visibilityState,
+            timerSource: 'service-worker'
+          };
+        }
+      } catch {
+        // tolerate transient navigation/frame disconnect and keep polling
+      }
+    }
+    await swSleep(80);
+  }
+
+  const err = new Error(`Wait condition timed out after ${timeoutMs}ms`);
+  err.code = 'TIMEOUT';
+  throw err;
+}
+
+async function handleActionWithSwWait(tab, action, params = {}) {
+  const defaultWait = action === 'click' ? 120 : (action === 'hover' ? 150 : 80);
+  const maxWait = action === 'click' ? 5000 : 3000;
+  const waitAfterMs = typeof params.waitAfterMs === 'number'
+    ? Math.min(maxWait, Math.max(0, params.waitAfterMs))
+    : defaultWait;
+
+  const immediateParams = {
+    ...params,
+    waitAfterMs: 0,
+    _returnBeforeState: waitAfterMs > 0 && (action === 'click' || action === 'hover')
+  };
+
+  const result = await handleTargetedAction(tab, action, immediateParams);
+
+  const beforeUrl = result._beforeUrl;
+  const beforeOverlayRefs = Array.isArray(result._beforeOverlayRefs) ? result._beforeOverlayRefs : null;
+  delete result._beforeUrl;
+  delete result._beforeOverlayRefs;
+
+  if (waitAfterMs <= 0) {
+    return result;
+  }
+
+  // Wait inside Service Worker so occluded/background tab setTimeout throttling never stalls actions
+  await swSleep(waitAfterMs);
+
+  try {
+    const probe = await sendToFrame(tab.id, result.frameId, '__get_overlays', {});
+    if (probe && probe.ok && probe.data) {
+      const prefixed = prefixFrameRefs(probe.data, result.frameId);
+      if (action === 'click' || action === 'hover') {
+        const beforeSet = new Set(beforeOverlayRefs || []);
+        result.newOverlays = (prefixed.overlays || []).filter((o) => !beforeSet.has(o.ref));
+      }
+      if (action === 'click') {
+        const curUrl = prefixed.url || result.currentUrl || '';
+        result.currentUrl = curUrl;
+        if (typeof beforeUrl === 'string') {
+          result.urlChanged = curUrl !== beforeUrl;
+        }
+      }
+      if (action === 'press_key') {
+        result.activeElementRef = prefixed.activeElementRef ?? result.activeElementRef;
+      }
+    }
+  } catch {
+    // Frame may have navigated after click/Enter; update URL from tabs API cleanly
+    if (action === 'click') {
+      try {
+        const refreshed = await chrome.tabs.get(tab.id);
+        if (refreshed && refreshed.url) {
+          result.currentUrl = refreshed.url;
+          if (typeof beforeUrl === 'string') {
+            result.urlChanged = refreshed.url !== beforeUrl;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return result;
+}
+
 async function handleTargetedAction(tab, action, params) {
   if (isRestrictedUrl(tab.url)) {
     throw new Error(`Cannot operate on restricted Chrome page: ${tab.url}`);
@@ -829,7 +1043,27 @@ async function handleRpc(action, params) {
       let activeTab = null;
       try {
         const t = await resolveTab();
-        activeTab = { tabId: t.id, windowId: t.windowId, title: t.title, url: t.url, status: t.status };
+        const occ = await getWindowOcclusionMeta(t, 'unknown');
+        let vis = 'unknown';
+        if (!isRestrictedUrl(t.url)) {
+          try {
+            const ping = await sendToFrame(t.id, 0, '__ping', {});
+            if (ping && ping.ok && ping.data?.visibilityState) {
+              vis = ping.data.visibilityState;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const finalOcc = vis !== 'unknown' ? await getWindowOcclusionMeta(t, vis) : occ;
+        activeTab = {
+          tabId: t.id,
+          windowId: t.windowId,
+          title: t.title,
+          url: t.url,
+          status: t.status,
+          ...finalOcc
+        };
       } catch {
         activeTab = null;
       }
@@ -1043,15 +1277,29 @@ async function handleRpc(action, params) {
     }
 
     case 'click':
+    case 'hover':
+    case 'press_key': {
+      const tab = await resolveTab(params.tabId);
+      if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+        await keepTabAwake(tab.id);
+      }
+      return await handleActionWithSwWait(tab, action, params);
+    }
+
+    case 'wait': {
+      const tab = await resolveTab(params.tabId);
+      if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+        await keepTabAwake(tab.id);
+      }
+      return await handleWaitAction(tab, params);
+    }
+
     case 'fill':
     case 'select':
     case 'check':
-    case 'hover':
-    case 'press_key':
     case 'scroll':
     case 'drag':
     case 'upload_file':
-    case 'wait':
     case 'storage': {
       const tab = await resolveTab(params.tabId);
       if (typeof params.tabId === 'number' && params.keepAwake !== false) {

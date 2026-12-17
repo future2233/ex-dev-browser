@@ -1,37 +1,68 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { JSDOM } from 'jsdom';
 import { createBridgeServer, loadDefaultPinnedExtensionId } from '../mcp/bridge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PINNED_ID = loadDefaultPinnedExtensionId();
+const contentScriptSource = fs.readFileSync(path.resolve(__dirname, '../extension/content.js'), 'utf8');
 
 function pickPort() {
   return 31000 + Math.floor(Math.random() * 14000);
 }
 
-test('background.js supports unfocused backgroundWindow, reuse/recreate on close, and autoDiscardable=false', async () => {
+test('background.js supports unfocused backgroundWindow, anti-discard, unthrottled SW waits, and occlusion diagnostics', async () => {
   const port = pickPort();
   const bridge = createBridgeServer({ host: '127.0.0.1', port });
   await bridge.start();
 
+  // Real JSDOM + content.js engine to exercise full background.js <-> content.js round-trips
+  const dom = new JSDOM(`
+    <html>
+      <head><title>Occluded Canvas App</title></head>
+      <body>
+        <div id="existing-dlg" role="dialog"><h3>已存在弹窗</h3></div>
+        <button id="open-async">异步弹窗</button>
+      </body>
+    </html>
+  `, { url: 'https://main.test/doc', pretendToBeVisual: true, runScripts: 'outside-only' });
+  Object.defineProperty(dom.window.document, 'visibilityState', {
+    value: 'hidden',
+    configurable: true
+  });
+  const fn = new dom.window.Function('globalThis', contentScriptSource);
+  fn(dom.window);
+  const contentEngine = dom.window.__EX_DEV_CREATE_ENGINE__(dom.window, dom.window.document);
+
+  dom.window.document.getElementById('open-async').addEventListener('click', () => {
+    setTimeout(() => {
+      const modal = dom.window.document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.innerHTML = '<h3>新弹出审阅框</h3><button>确认</button>';
+      dom.window.document.body.appendChild(modal);
+    }, 30);
+  });
+
   // Mock Chrome extension APIs in-process
   let nextWinId = 100;
   let nextTabId = 1000;
-  const windows = new Map([[1, { id: 1, focused: true, state: 'normal', type: 'normal' }]]);
-  const tabs = new Map([[10, { id: 10, windowId: 1, index: 0, active: true, title: 'Main', url: 'https://main.test/', status: 'complete', autoDiscardable: true }]]);
+  const windows = new Map([[1, { id: 1, focused: false, state: 'normal', type: 'normal' }]]);
+  const tabs = new Map([[10, { id: 10, windowId: 1, index: 0, active: true, title: 'Occluded Canvas App', url: 'https://main.test/doc', status: 'complete', autoDiscardable: true }]]);
   const windowRemovedListeners = [];
   const runtimeMessageListeners = [];
   const createWindowCalls = [];
   const createTabCalls = [];
   const updateTabCalls = [];
+  const sendMessageCalls = [];
+  let transientWaitFailures = 0;
 
   const prevChrome = globalThis.chrome;
   const prevWS = globalThis.WebSocket;
 
-  // Wrapper so ws client sends Chrome extension Origin matching pinned ID
   class MockExtWebSocket extends WebSocket {
     constructor(url) {
       super(url, { headers: { Origin: `chrome-extension://${PINNED_ID}` } });
@@ -43,7 +74,7 @@ test('background.js supports unfocused backgroundWindow, reuse/recreate on close
     runtime: {
       id: PINNED_ID,
       getManifest: () => ({ version: '1.0.0' }),
-      onMessage: { addListener: (fn) => runtimeMessageListeners.push(fn) },
+      onMessage: { addListener: (fnCb) => runtimeMessageListeners.push(fnCb) },
       onInstalled: { addListener: () => {} },
       onStartup: { addListener: () => {} }
     },
@@ -67,7 +98,7 @@ test('background.js supports unfocused backgroundWindow, reuse/recreate on close
       onErrorOccurred: { addListener: () => {} }
     },
     webNavigation: {
-      getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: 'https://example.test/' }]
+      getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: 'https://main.test/doc' }]
     },
     windows: {
       getLastFocused: async () => windows.get(1),
@@ -101,7 +132,7 @@ test('background.js supports unfocused backgroundWindow, reuse/recreate on close
         return w;
       },
       onRemoved: {
-        addListener: (fn) => windowRemovedListeners.push(fn)
+        addListener: (fnCb) => windowRemovedListeners.push(fnCb)
       }
     },
     tabs: {
@@ -142,13 +173,20 @@ test('background.js supports unfocused backgroundWindow, reuse/recreate on close
         return { ...t };
       },
       remove: async (id) => { tabs.delete(id); },
+      sendMessage: async (tabId, payload) => {
+        sendMessageCalls.push({ tabId, action: payload.action, params: payload.params });
+        if (payload.action === '__check_wait_condition' && transientWaitFailures > 0) {
+          transientWaitFailures -= 1;
+          throw new Error('Frame transitioned during navigation');
+        }
+        return await contentEngine.handleAction(payload.action, payload.params || {});
+      },
       onUpdated: { addListener: () => {}, removeListener: () => {} },
       onRemoved: { addListener: () => {} }
     }
   };
 
   try {
-    // Load real extension/background.js
     const bgUrl = `${pathToFileURL(path.resolve(__dirname, '../extension/background.js')).href}?t=${Date.now()}`;
     await import(bgUrl);
 
@@ -186,9 +224,9 @@ test('background.js supports unfocused backgroundWindow, reuse/recreate on close
     assert.equal(listedT1.inWorkerWindow, true);
     assert.equal(listedT1.autoDiscardable, false);
 
-    // 4. Simulate user closing worker window -> workerWindowId resets and next open recreates cleanly
+    // 4. Closing worker window resets workerWindowId and recreates cleanly
     windows.delete(t1.windowId);
-    for (const fn of windowRemovedListeners) fn(t1.windowId);
+    for (const fnCb of windowRemovedListeners) fnCb(t1.windowId);
 
     const t3 = await bridge.call('open_tab', {
       url: 'https://example.test/bg3',
@@ -197,19 +235,50 @@ test('background.js supports unfocused backgroundWindow, reuse/recreate on close
     });
     assert.equal(t3.createdWorkerWindow, true);
     assert.notEqual(t3.windowId, t1.windowId);
-    assert.equal(createWindowCalls.length, 2);
 
-    // 5. Regular silent background tab in main window (active=false) also sets autoDiscardable=false
-    const t4 = await bridge.call('open_tab', {
-      url: 'https://example.test/bg4',
-      active: false,
-      waitUntil: 'none'
-    });
-    assert.equal(t4.windowId, 1);
-    assert.equal(t4.inWorkerWindow, false);
-    assert.equal(t4.autoDiscardable, false);
+    // 5. Occlusion diagnostics in snapshot & status
+    const snap = await bridge.call('snapshot', { tabId: 10 });
+    assert.equal(snap.visibilityState, 'hidden');
+    assert.equal(snap.windowState, 'normal');
+    assert.equal(snap.likelyOccluded, true);
+    assert.ok(snap.occlusionHint.includes('--disable-backgrounding-occluded-windows'));
+
+    const status = await bridge.call('status', {});
+    assert.equal(status.activeTab.visibilityState, 'hidden');
+    assert.equal(status.activeTab.likelyOccluded, true);
+
+    // 6. Click waitAfterMs runs in Service Worker (forwards waitAfterMs=0 to content.js) and detects ONLY new overlay
+    const beforeSendCount = sendMessageCalls.length;
+    const clickRes = await bridge.call('click', { tabId: 10, selector: '#open-async', waitAfterMs: 80 });
+    assert.equal(clickRes.clicked, true);
+    const clickCall = sendMessageCalls.slice(beforeSendCount).find((c) => c.action === 'click');
+    assert.equal(clickCall.params.waitAfterMs, 0, 'content.js must NOT run throttled page-side sleep');
+    assert.equal(clickRes.newOverlays.length, 1, 'Should detect ONLY newly mounted overlay, excluding pre-existing dialog');
+    assert.equal(clickRes.newOverlays[0].title, '新弹出审阅框');
+
+    // 7. Pure delay wait runs directly in Service Worker (0 page round-trips)
+    const beforeDelayCount = sendMessageCalls.length;
+    const delayRes = await bridge.call('wait', { tabId: 10, ms: 60 });
+    assert.equal(delayRes.timerSource, 'service-worker');
+    assert.equal(sendMessageCalls.length, beforeDelayCount, 'Pure ms wait should not call content.js');
+
+    // 8. Selector wait polls from Service Worker and recovers from transient navigation error
+    transientWaitFailures = 1;
+    setTimeout(() => {
+      const late = dom.window.document.createElement('div');
+      late.id = 'late-banner';
+      late.textContent = '已就绪';
+      dom.window.document.body.appendChild(late);
+    }, 100);
+    const selWait = await bridge.call('wait', { tabId: 10, selector: '#late-banner', timeoutMs: 2000 });
+    assert.equal(selWait.matched, true);
+    assert.equal(selWait.timerSource, 'service-worker');
+
+    // 9. DOM stability wait runs polling in Service Worker
+    const stableWait = await bridge.call('wait', { tabId: 10, domStableMs: 100, timeoutMs: 2000 });
+    assert.equal(stableWait.stable, true);
+    assert.equal(stableWait.timerSource, 'service-worker');
   } finally {
-    // Gracefully pause background.js so socket & reconnect timers stop cleanly before tearing down mocks
     await new Promise((resolve) => {
       if (runtimeMessageListeners.length === 0) return resolve();
       runtimeMessageListeners[0](

@@ -3,6 +3,7 @@
     let refCounter = 0;
     const refToEl = new Map();
     const elToRef = new WeakMap();
+    const stabilityWatchers = new Map();
 
     function normalizeText(str) {
       return String(str || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
@@ -742,6 +743,8 @@
         url: win.location?.href || '',
         title: doc.title || '',
         readyState: doc.readyState || '',
+        visibilityState: doc.visibilityState || 'unknown',
+        hasFocus: typeof doc.hasFocus === 'function' ? doc.hasFocus() : false,
         viewport: {
           width: win.innerWidth || 0,
           height: win.innerHeight || 0
@@ -793,6 +796,8 @@
         const scrollEl = doc.scrollingElement || doc.documentElement || doc.body;
         data.meta = {
           readyState: doc.readyState || '',
+          visibilityState: doc.visibilityState || 'unknown',
+          hasFocus: typeof doc.hasFocus === 'function' ? doc.hasFocus() : false,
           lang: doc.documentElement?.lang || '',
           description: desc,
           canonical,
@@ -1155,7 +1160,8 @@
       if (!resolved.ok) return resolved;
 
       const beforeUrl = win.location?.href || '';
-      const beforeOverlayRefs = new Set(detectOverlays().map((o) => o.ref));
+      const beforeOverlayRefs = Array.from(new Set(detectOverlays().map((o) => o.ref)));
+      const beforeOverlaySet = new Set(beforeOverlayRefs);
 
       const pt = performClickOnElement(resolved.element, {
         button: params.button,
@@ -1170,19 +1176,21 @@
 
       const currentUrl = win.location?.href || '';
       const afterOverlays = detectOverlays();
-      const newOverlays = afterOverlays.filter((o) => !beforeOverlayRefs.has(o.ref));
+      const newOverlays = afterOverlays.filter((o) => !beforeOverlaySet.has(o.ref));
 
-      return {
-        ok: true,
-        data: {
-          clicked: true,
-          point: pt,
-          target: describeElement(resolved.element, false),
-          urlChanged: currentUrl !== beforeUrl,
-          currentUrl,
-          newOverlays
-        }
+      const data = {
+        clicked: true,
+        point: pt,
+        target: describeElement(resolved.element, false),
+        urlChanged: currentUrl !== beforeUrl,
+        currentUrl,
+        newOverlays
       };
+      if (params._returnBeforeState) {
+        data._beforeUrl = beforeUrl;
+        data._beforeOverlayRefs = beforeOverlayRefs;
+      }
+      return { ok: true, data };
     }
 
     function setNativeValue(el, value) {
@@ -1591,7 +1599,8 @@
       if (params.scrollIntoView !== false && typeof el.scrollIntoView === 'function') {
         try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' }); } catch { /* ignore */ }
       }
-      const beforeOverlayRefs = new Set(detectOverlays().map((o) => o.ref));
+      const beforeOverlayRefs = Array.from(new Set(detectOverlays().map((o) => o.ref)));
+      const beforeOverlaySet = new Set(beforeOverlayRefs);
       const pt = getElementCenter(el, resolved.point);
 
       dispatchPointerAndMouse(el, 'pointerover', { x: pt.x, y: pt.y, buttons: 0 });
@@ -1604,16 +1613,17 @@
       const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(3000, Math.max(0, params.waitAfterMs)) : 150;
       if (waitAfterMs > 0) await sleep(waitAfterMs);
 
-      const newOverlays = detectOverlays().filter((o) => !beforeOverlayRefs.has(o.ref));
-      return {
-        ok: true,
-        data: {
-          hovered: true,
-          point: pt,
-          target: describeElement(el, false),
-          newOverlays
-        }
+      const newOverlays = detectOverlays().filter((o) => !beforeOverlaySet.has(o.ref));
+      const data = {
+        hovered: true,
+        point: pt,
+        target: describeElement(el, false),
+        newOverlays
       };
+      if (params._returnBeforeState) {
+        data._beforeOverlayRefs = beforeOverlayRefs;
+      }
+      return { ok: true, data };
     }
 
     async function pressKey(params = {}) {
@@ -1664,7 +1674,8 @@
         if (!resolved.ok) return resolved;
         if (params.intoView) {
           resolved.element.scrollIntoView?.({ behavior: params.smooth ? 'smooth' : 'instant', block: params.block || 'center', inline: 'nearest' });
-          await sleep(100);
+          const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(3000, Math.max(0, params.waitAfterMs)) : 0;
+          if (waitAfterMs > 0) await sleep(waitAfterMs);
           return {
             ok: true,
             data: {
@@ -1719,7 +1730,8 @@
         scroller.scrollTop = targetTop;
       }
 
-      await sleep(100);
+      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(3000, Math.max(0, params.waitAfterMs)) : 0;
+      if (waitAfterMs > 0) await sleep(waitAfterMs);
       const scrollTop = Math.round(container ? container.scrollTop : (win.scrollY ?? scroller.scrollTop ?? 0));
       const scrollLeft = Math.round(container ? container.scrollLeft : (win.scrollX ?? scroller.scrollLeft ?? 0));
       const scrollHeight = Math.round(scroller.scrollHeight || 0);
@@ -1913,31 +1925,7 @@
       const urlRegex = params.urlRegex ? new RegExp(params.urlRegex) : null;
 
       while (Date.now() - start <= timeoutMs) {
-        let matched = true;
-
-        if (params.selector) {
-          const nodes = deepQuerySelectorAll(params.selector, doc, params.pierceShadow !== false);
-          const visibleNodes = nodes.filter((n) => isElementVisible(n));
-          if (state === 'visible') matched = visibleNodes.length > 0;
-          else if (state === 'attached') matched = nodes.length > 0;
-          else if (state === 'hidden') matched = visibleNodes.length === 0;
-          else if (state === 'detached') matched = nodes.length === 0;
-        }
-
-        if (matched && params.text) {
-          const found = findByText(params.text, { exact: Boolean(params.exact), visibleOnly: true });
-          matched = state === 'hidden' || state === 'detached' ? found.length === 0 : found.length > 0;
-        }
-
-        if (matched && params.urlContains) {
-          matched = (win.location?.href || '').includes(params.urlContains);
-        }
-
-        if (matched && urlRegex) {
-          matched = urlRegex.test(win.location?.href || '');
-        }
-
-        if (matched) {
+        if (checkWaitConditionSync(params, state, urlRegex)) {
           return {
             ok: true,
             data: {
@@ -1951,6 +1939,81 @@
       }
 
       return { ok: false, code: 'TIMEOUT', error: `Wait condition timed out after ${timeoutMs}ms` };
+    }
+
+    function checkWaitConditionSync(params = {}, stateArg = null, urlRegexArg = null) {
+      const state = stateArg || params.state || 'visible';
+      const urlRegex = urlRegexArg || (params.urlRegex ? new RegExp(params.urlRegex) : null);
+      let matched = true;
+
+      if (params.selector) {
+        const nodes = deepQuerySelectorAll(params.selector, doc, params.pierceShadow !== false);
+        const visibleNodes = nodes.filter((n) => isElementVisible(n));
+        if (state === 'visible') matched = visibleNodes.length > 0;
+        else if (state === 'attached') matched = nodes.length > 0;
+        else if (state === 'hidden') matched = visibleNodes.length === 0;
+        else if (state === 'detached') matched = nodes.length === 0;
+      }
+
+      if (matched && params.text) {
+        const found = findByText(params.text, { exact: Boolean(params.exact), visibleOnly: true });
+        matched = state === 'hidden' || state === 'detached' ? found.length === 0 : found.length > 0;
+      }
+
+      if (matched && params.urlContains) {
+        matched = (win.location?.href || '').includes(params.urlContains);
+      }
+
+      if (matched && urlRegex) {
+        matched = urlRegex.test(win.location?.href || '');
+      }
+
+      return matched;
+    }
+
+    function startDomStabilityWatcher(params = {}) {
+      const watchId = params.watchId || `sw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const entry = { lastMutationAt: Date.now(), mutationCount: 0, observer: null };
+      const MutationObserverCtor = win.MutationObserver || globalScope.MutationObserver;
+      if (MutationObserverCtor && (doc.body || doc.documentElement)) {
+        const observer = new MutationObserverCtor(() => {
+          entry.lastMutationAt = Date.now();
+          entry.mutationCount += 1;
+        });
+        observer.observe(doc.body || doc.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true
+        });
+        entry.observer = observer;
+      }
+      stabilityWatchers.set(watchId, entry);
+      return { ok: true, data: { watchId, startedAt: entry.lastMutationAt } };
+    }
+
+    function checkDomStabilityWatcher(params = {}) {
+      const entry = stabilityWatchers.get(params.watchId);
+      if (!entry) {
+        return { ok: false, code: 'NOT_FOUND', error: `Unknown stability watcher: ${params.watchId}` };
+      }
+      const now = Date.now();
+      return {
+        ok: true,
+        data: {
+          quietMs: now - entry.lastMutationAt,
+          mutationCount: entry.mutationCount
+        }
+      };
+    }
+
+    function stopDomStabilityWatcher(params = {}) {
+      const entry = stabilityWatchers.get(params.watchId);
+      if (entry) {
+        try { entry.observer?.disconnect(); } catch { /* ignore */ }
+        stabilityWatchers.delete(params.watchId);
+      }
+      return { ok: true, data: { stopped: true } };
     }
 
     function storage(params = {}) {
@@ -1970,6 +2033,8 @@
             origin: win.location?.origin || '',
             title: doc.title || '',
             readyState: doc.readyState || '',
+            visibilityState: doc.visibilityState || 'unknown',
+            hasFocus: typeof doc.hasFocus === 'function' ? doc.hasFocus() : false,
             viewport: { width: win.innerWidth || 0, height: win.innerHeight || 0 },
             scroll: {
               x: Math.round(win.scrollX || scrollEl?.scrollLeft || 0),
@@ -2087,7 +2152,40 @@
     async function handleAction(action, params = {}) {
       switch (action) {
         case '__ping':
-          return { ok: true, data: { ready: true, url: win.location?.href || '' } };
+          return {
+            ok: true,
+            data: {
+              ready: true,
+              url: win.location?.href || '',
+              visibilityState: doc.visibilityState || 'unknown',
+              hasFocus: typeof doc.hasFocus === 'function' ? doc.hasFocus() : false
+            }
+          };
+        case '__get_overlays':
+          return {
+            ok: true,
+            data: {
+              url: win.location?.href || '',
+              visibilityState: doc.visibilityState || 'unknown',
+              activeElementRef: doc.activeElement && doc.activeElement !== doc.body ? registerElement(doc.activeElement) : null,
+              overlays: detectOverlays()
+            }
+          };
+        case '__check_wait_condition':
+          return {
+            ok: true,
+            data: {
+              matched: checkWaitConditionSync(params),
+              url: win.location?.href || '',
+              visibilityState: doc.visibilityState || 'unknown'
+            }
+          };
+        case '__dom_stability_start':
+          return startDomStabilityWatcher(params);
+        case '__dom_stability_check':
+          return checkDomStabilityWatcher(params);
+        case '__dom_stability_stop':
+          return stopDomStabilityWatcher(params);
         case 'console':
           return queryPageHook('get_console', params);
         case 'network':

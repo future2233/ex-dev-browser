@@ -10,7 +10,7 @@
 - **固定公钥 ID 免配置自动配对**：扩展内嵌固定 RSA-2048 公钥（固定扩展 ID：`gnojeeekamejlghchhoghkenekifecpa`），本地 Bridge 默认锁定该扩展 ID 白名单自动配对，用户装好即连，无需手动填写 Token，同时拦截普通网页（防 CSWSH）与第三方扩展的未授权连接。
 - **全动态模式 + 完整取数 + 无 CDP 控制台/接口观测**：不依赖固定场景或字段白名单；自动扫描主文档、多层级 `iframe` 与 open Shadow DOM，分配跨帧引用 `ref`（如 `f0:e12`），支持分页完整提取全文、Markdown 结构、全量表单/表格/链接/图片/浮层及原始 HTML；同时内置 `MAIN` world 被动环形缓冲与只读 `webRequest` 监听，可直接读取页面 Console 日志、未捕获异常以及 `fetch`/`XHR` 接口 JSON 请求体与响应体（自动跳过 SSE 流防止阻塞）。
 - **全类型页面交互**：不仅覆盖原生 `<select>` 与异步自定义下拉/搜索下拉/多级级联（`optionPath`），还完整覆盖点击（单击/双击/右键/组合键/坐标）、输入（`set`/逐字 `type`/`append`，兼容 React/Vue 受控组件与 `contenteditable`）、复选框/Switch 幂等勾选、悬停捕获菜单、键盘按键、容器与整页滚动、Pointer+HTML5 拖拽、本机文件 `DataTransfer` 上传、动态等待（选择器/文本/URL/DOM 稳定静默窗口）及可见视口截图。
-- **多 Agent 并发复用与纯后台无打扰模式**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge，多个本机 Agent / Harness 并发启动自动走 Leader/Follower 代理复用；支持 `browser_open_tab({ url, backgroundWindow: true })` 在不抢焦点（`focused: false`）的独立底层工作窗口中运行后台任务，并自动设置 `autoDiscardable: false` 防止 Chrome 内存节省程序休眠回收后台标签页。
+- **多 Agent 并发复用与纯后台无打扰模式**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge，多个本机 Agent / Harness 并发启动自动走 Leader/Follower 代理复用；支持 `browser_open_tab({ url, backgroundWindow: true })` 在不抢焦点（`focused: false`）的独立底层工作窗口中运行后台任务、自动设置 `autoDiscardable: false` 防休眠，并将 `browser_wait` 与 `click`/`hover`/`press_key` 的 `waitAfterMs` 定时调度统一放在不受后台标签页节流的 Service Worker 中执行；同时在 `browser_snapshot` / `browser_get_page_data` / `browser_status` 中透出 `visibilityState` 与 `likelyOccluded` 遮挡诊断。
 
 ---
 
@@ -128,6 +128,18 @@ curl -X POST http://127.0.0.1:19366/rpc \
   -H "Content-Type: application/json" \
   -d '{"action":"get_page_data","params":{"sections":["meta","text","forms","tables","links","overlays"]}}'
 ```
+
+---
+
+### 5. 单屏后台跑 Canvas / 重度 SPA 避坑（Windows Native Window Occlusion）
+
+Windows 版 Chrome 在窗口被其他最大化软件 **100% 遮挡**时会触发内核级窗口遮挡检测，暂停页面 `requestAnimationFrame`（如腾讯文档 Canvas、Figma、部分虚拟滚动列表与可见截图）。如需单屏全遮挡下仍后台正常渲染，可给 Chrome 启动快捷方式追加官方参数并重启 Chrome（保持 Chrome 在底层不最小化即可）：
+
+```text
+--disable-backgrounding-occluded-windows
+```
+
+`browser_snapshot` / `browser_get_page_data` / `browser_status` 会自动返回 `visibilityState`、`windowState` 与 `likelyOccluded`（并在疑似被遮挡时给出 `occlusionHint` 提示）。
 
 ---
 
