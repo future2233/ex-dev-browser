@@ -46,10 +46,19 @@ test('packExtension produces deterministic CRX3 with valid RSA-SHA256 signature 
     assert.equal(verified.version, 3);
     assert.equal(verified.extensionId, first.extensionId);
 
-    // Repacking with the same key must keep the exact same Chrome Extension ID
+    // Plant a stale file and verify incremental in-place sync cleans it WITHOUT deleting dist/extension root
+    const statBefore = fs.statSync(first.unpackedDir);
+    const staleDir = path.join(first.unpackedDir, 'obsolete');
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, 'stale.js'), '// stale', 'utf8');
+
+    // Repacking with the same key must keep the exact same Chrome Extension ID and preserve root dir inode
     const second = packExtension({ srcDir: EXT_DIR, outDir: tmpOut, keyPath: tmpKey, syncPinned: false });
     assert.equal(second.keyGenerated, false);
     assert.equal(second.extensionId, first.extensionId);
+    assert.equal(fs.existsSync(staleDir), false, 'Stale subdir/file should be pruned');
+    const statAfter = fs.statSync(second.unpackedDir);
+    assert.equal(statAfter.ino, statBefore.ino, 'unpackedDir root should be updated in place, not deleted/recreated');
   } finally {
     fs.rmSync(tmpOut, { recursive: true, force: true });
   }

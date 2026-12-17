@@ -104,10 +104,13 @@ export function registerBrowserTools(server, bridge) {
 
   server.tool(
     'browser_open_tab',
-    'Open a new Chrome tab at the specified URL.',
+    'Open a new Chrome tab. For silent background automation without stealing desktop focus or switching your main tab, pass active=false or backgroundWindow=true (creates/reuses a dedicated unfocused worker window and disables Memory Saver auto-discard).',
     {
       url: z.string().optional().describe('URL to open (default about:blank)'),
-      active: z.boolean().optional().describe('Focus the new tab immediately (default true)'),
+      active: z.boolean().optional().describe('Activate the new tab within its window (default true in main window, false when adding to an existing backgroundWindow)'),
+      backgroundWindow: z.boolean().optional().describe('Open in a dedicated unfocused Chrome background worker window so your main browser window and desktop focus are never disturbed (default false)'),
+      windowId: z.number().int().optional().describe('Optional explicit Chrome windowId to open the tab in'),
+      keepAwake: z.boolean().optional().describe('Set autoDiscardable=false so Chrome Memory Saver does not hibernate this background tab (default true)'),
       waitUntil: z.enum(['complete', 'none']).optional().describe('Wait until tab finishes loading (default complete)'),
       timeoutMs: z.number().int().optional().describe('Navigation wait timeout in ms (default 15000)')
     },

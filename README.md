@@ -10,7 +10,7 @@
 - **固定公钥 ID 免配置自动配对**：扩展内嵌固定 RSA-2048 公钥（固定扩展 ID：`gnojeeekamejlghchhoghkenekifecpa`），本地 Bridge 默认锁定该扩展 ID 白名单自动配对，用户装好即连，无需手动填写 Token，同时拦截普通网页（防 CSWSH）与第三方扩展的未授权连接。
 - **全动态模式 + 完整取数 + 无 CDP 控制台/接口观测**：不依赖固定场景或字段白名单；自动扫描主文档、多层级 `iframe` 与 open Shadow DOM，分配跨帧引用 `ref`（如 `f0:e12`），支持分页完整提取全文、Markdown 结构、全量表单/表格/链接/图片/浮层及原始 HTML；同时内置 `MAIN` world 被动环形缓冲与只读 `webRequest` 监听，可直接读取页面 Console 日志、未捕获异常以及 `fetch`/`XHR` 接口 JSON 请求体与响应体（自动跳过 SSE 流防止阻塞）。
 - **全类型页面交互**：不仅覆盖原生 `<select>` 与异步自定义下拉/搜索下拉/多级级联（`optionPath`），还完整覆盖点击（单击/双击/右键/组合键/坐标）、输入（`set`/逐字 `type`/`append`，兼容 React/Vue 受控组件与 `contenteditable`）、复选框/Switch 幂等勾选、悬停捕获菜单、键盘按键、容器与整页滚动、Pointer+HTML5 拖拽、本机文件 `DataTransfer` 上传、动态等待（选择器/文本/URL/DOM 稳定静默窗口）及可见视口截图。
-- **多 Agent 并发复用（Leader/Follower 自动降级）**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge；若已有其他 MCP 实例或独立 Bridge 占用该端口，后续实例会自动切为代理模式复用同一条扩展连接，支持多个本机 Agent / Harness 并发调用不冲突。
+- **多 Agent 并发复用与纯后台无打扰模式**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge，多个本机 Agent / Harness 并发启动自动走 Leader/Follower 代理复用；支持 `browser_open_tab({ url, backgroundWindow: true })` 在不抢焦点（`focused: false`）的独立底层工作窗口中运行后台任务，并自动设置 `autoDiscardable: false` 防止 Chrome 内存节省程序休眠回收后台标签页。
 
 ---
 
@@ -49,10 +49,11 @@ ex-dev/
 ├── scripts/
 │   └── pack-crx.mjs            # MV3 规范校验 + 纯 Node CRX3 / ZIP / 解压包一键打包脚本
 ├── tests/
-│   ├── dom-engine.test.mjs     # 动态采集、Shadow DOM、异步多级下拉与全类型交互测试
-│   ├── page-hook.test.mjs      # Console/未捕获异常/Fetch/XHR/SSE 安全跳过/防 getter 触发测试
-│   ├── bridge-and-mcp.test.mjs # Origin/扩展 ID/Token 防护、多端代理、MCP stdio 端到端测试
-│   └── crx-pack.test.mjs       # MV3 规范、CRX3 RSA-SHA256 验签与固定扩展 ID 测试
+│   ├── background-worker.test.mjs # 独立后台工作窗口、防休眠 autoDiscardable 与重连闭环测试
+│   ├── dom-engine.test.mjs        # 动态采集、Shadow DOM、异步多级下拉与全类型交互测试
+│   ├── page-hook.test.mjs         # Console/未捕获异常/Fetch/XHR/SSE 安全跳过/防 getter 触发测试
+│   ├── bridge-and-mcp.test.mjs    # Origin/扩展 ID/Token 防护、多端代理、MCP stdio 端到端测试
+│   └── crx-pack.test.mjs          # MV3 规范、原地同步 dist/extension、CRX3 验签与固定 ID 测试
 ├── dist/                       # 构建产物目录（已 .gitignore）：.crx / .zip / 解压版 extension/
 ├── .keys/                      # 本地 RSA-2048 签名私钥（已 .gitignore，严禁提交）
 └── package.json
@@ -80,7 +81,7 @@ npm run pack:crx
 
 - **方式 A：解压目录加载（Windows 正式版 Chrome 本机使用推荐）**
   1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
-  2. 点击 **加载已解压的扩展程序**，选择 `dist/extension`（或直接选择 `extension`）。
+  2. 点击 **加载已解压的扩展程序**，推荐直接选择稳定源码目录 `extension`（或 `dist/extension`，`pack:crx` 已采用原地增量同步不删根目录）。
   3. 加载后扩展 ID 自动固定为 `gnojeeekamejlghchhoghkenekifecpa`，无需任何手动配置；已打开的旧标签页无需刷新，首次调用会自动按需注入脚本。
 - **方式 B：CRX3 安装包（企业组策略 / 定制 Chromium）**
   - 通过企业组策略 `ExtensionInstallForcelist` / `ExtensionSettings` 或支持离线 `.crx` 的浏览器直接安装 `dist/ex-dev-extension-v<version>.crx`。
@@ -136,7 +137,7 @@ curl -X POST http://127.0.0.1:19366/rpc \
 | :--- | :--- | :--- |
 | **连接与标签页** | `browser_status` | 查看 Bridge 模式（`host`/`proxy`）、配对策略、扩展连接状态与当前活动标签页 |
 | | `browser_list_tabs` | 列出所有窗口的 Chrome 标签页（`tabId` / 窗口 / 标题 / URL / 激活状态） |
-| | `browser_open_tab` | 打开新标签页，可选等待加载完成 |
+| | `browser_open_tab` | 打开新标签页；支持 `active: false` 或 `backgroundWindow: true`（不抢焦点独立后台工作窗口）与默认 `keepAwake: true` 防休眠 |
 | | `browser_activate_tab` | 切换并聚焦指定 `tabId` 及其窗口 |
 | | `browser_close_tab` | 关闭指定或当前标签页 |
 | | `browser_navigate` | 跳转 URL、刷新（支持 `ignoreCache`）、后退、前进 |

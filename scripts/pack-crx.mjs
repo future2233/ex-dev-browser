@@ -434,13 +434,44 @@ export function verifyCrx3Buffer(crxBuffer) {
   };
 }
 
-function copyCleanExtension(srcDir, dstDir) {
-  fs.rmSync(dstDir, { recursive: true, force: true });
+function pruneEmptyDirs(dirPath, rootDir) {
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      pruneEmptyDirs(path.join(dirPath, entry.name), rootDir);
+    }
+  }
+  if (dirPath !== rootDir && fs.readdirSync(dirPath).length === 0) {
+    fs.rmdirSync(dirPath);
+  }
+}
+
+function syncCleanExtension(srcDir, dstDir) {
+  // Update dist/extension IN PLACE without deleting the root directory itself
+  // (avoids breaking Windows directory handles if Chrome has loaded dist/extension unpacked)
   fs.mkdirSync(dstDir, { recursive: true });
-  for (const file of collectFiles(srcDir)) {
+  const srcFiles = collectFiles(srcDir);
+  const expectedRel = new Set(srcFiles.map((f) => f.relPosix));
+
+  // Remove only stale files that no longer exist in srcDir
+  if (fs.existsSync(dstDir)) {
+    for (const existing of collectFiles(dstDir)) {
+      if (!expectedRel.has(existing.relPosix)) {
+        fs.rmSync(existing.fullPath, { force: true });
+      }
+    }
+    pruneEmptyDirs(dstDir, dstDir);
+  }
+
+  for (const file of srcFiles) {
     const outPath = path.join(dstDir, file.relPosix);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    fs.copyFileSync(file.fullPath, outPath);
+    const srcBuf = fs.readFileSync(file.fullPath);
+    if (fs.existsSync(outPath)) {
+      const dstBuf = fs.readFileSync(outPath);
+      if (dstBuf.equals(srcBuf)) continue;
+    }
+    fs.writeFileSync(outPath, srcBuf);
   }
 }
 
@@ -459,7 +490,7 @@ export function packExtension(options = {}) {
 
   fs.mkdirSync(outDir, { recursive: true });
   const unpackedDir = path.join(outDir, 'extension');
-  copyCleanExtension(srcDir, unpackedDir);
+  syncCleanExtension(srcDir, unpackedDir);
 
   // Pin public key into dist/extension/manifest.json so unpacked loading always keeps fixed extensionId
   const unpackedManifest = { ...manifest, key: spkiBase64 };

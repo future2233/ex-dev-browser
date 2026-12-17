@@ -19,6 +19,7 @@ let reconnectTimer = null;
 let heartbeatTimer = null;
 let reconnectAttempts = 0;
 let actionLogs = [];
+let workerWindowId = null;
 
 // Passive chrome.webRequest per-tab ring buffer (no debugger permission required)
 const webRequestsByTab = new Map();
@@ -95,6 +96,49 @@ function setupWebRequestListeners() {
       webRequestsByTab.delete(tabId);
     }
   });
+
+  if (chrome.windows && chrome.windows.onRemoved) {
+    chrome.windows.onRemoved.addListener((winId) => {
+      if (workerWindowId === winId) {
+        workerWindowId = null;
+      }
+    });
+  }
+}
+
+async function keepTabAwake(tabId) {
+  if (typeof tabId !== 'number') return false;
+  try {
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureWorkerWindow(initialUrl = 'about:blank') {
+  if (typeof workerWindowId === 'number') {
+    try {
+      const existing = await chrome.windows.get(workerWindowId);
+      if (existing && typeof existing.id === 'number') {
+        return { windowId: existing.id, createdWindow: false, initialTab: null };
+      }
+    } catch {
+      workerWindowId = null;
+    }
+  }
+
+  const created = await chrome.windows.create({
+    url: initialUrl,
+    focused: false,
+    type: 'normal',
+    state: 'normal',
+    width: 1280,
+    height: 860
+  });
+  workerWindowId = created.id;
+  const initialTab = Array.isArray(created.tabs) && created.tabs.length > 0 ? created.tabs[0] : null;
+  return { windowId: created.id, createdWindow: true, initialTab };
 }
 
 setupWebRequestListeners();
@@ -796,6 +840,7 @@ async function handleRpc(action, params) {
         bridgeHost: config.host,
         bridgePort: config.port,
         tokenConfigured: Boolean(config.token),
+        workerWindowId,
         activeTab
       };
     }
@@ -811,6 +856,7 @@ async function handleRpc(action, params) {
       }
       return {
         focusedWindowId,
+        workerWindowId,
         count: tabs.length,
         tabs: tabs.map((t) => ({
           tabId: t.id,
@@ -818,6 +864,8 @@ async function handleRpc(action, params) {
           index: t.index,
           active: t.active,
           inFocusedWindow: t.windowId === focusedWindowId,
+          inWorkerWindow: workerWindowId !== null && t.windowId === workerWindowId,
+          autoDiscardable: t.autoDiscardable,
           title: t.title || '',
           url: t.url || '',
           status: t.status || '',
@@ -829,18 +877,57 @@ async function handleRpc(action, params) {
 
     case 'open_tab': {
       const url = params.url || 'about:blank';
-      const active = params.active !== false;
-      const created = await chrome.tabs.create({ url, active });
+      const useBackgroundWindow = Boolean(params.backgroundWindow);
+      const keepAwake = params.keepAwake !== false;
+
+      let created;
+      let createdWindow = false;
+      if (useBackgroundWindow) {
+        const winInfo = await ensureWorkerWindow(url);
+        createdWindow = winInfo.createdWindow;
+        if (winInfo.createdWindow && winInfo.initialTab) {
+          created = winInfo.initialTab;
+        } else {
+          const activeInWorker = params.active === true;
+          created = await chrome.tabs.create({
+            windowId: winInfo.windowId,
+            url,
+            active: activeInWorker
+          });
+        }
+      } else {
+        const active = params.active !== false;
+        const createOpts = { url, active };
+        if (typeof params.windowId === 'number') {
+          createOpts.windowId = params.windowId;
+        }
+        created = await chrome.tabs.create(createOpts);
+      }
+
+      let keptAwake = false;
+      if (keepAwake) {
+        keptAwake = await keepTabAwake(created.id);
+      }
+
       let finalTab = created;
       let timedOut = false;
       if (params.waitUntil !== 'none' && /^https?:/i.test(url)) {
         const waited = await waitForTabComplete(created.id, params.timeoutMs || 15000);
         if (waited.tab) finalTab = waited.tab;
         timedOut = waited.timedOut;
+      } else if (keptAwake) {
+        try {
+          finalTab = await chrome.tabs.get(created.id);
+        } catch {
+          // ignore
+        }
       }
       return {
         tabId: finalTab.id,
         windowId: finalTab.windowId,
+        inWorkerWindow: workerWindowId !== null && finalTab.windowId === workerWindowId,
+        createdWorkerWindow: createdWindow,
+        autoDiscardable: finalTab.autoDiscardable,
         title: finalTab.title || '',
         url: finalTab.url || url,
         status: finalTab.status || '',
@@ -876,6 +963,9 @@ async function handleRpc(action, params) {
 
     case 'navigate': {
       const tab = await resolveTab(params.tabId);
+      if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+        await keepTabAwake(tab.id);
+      }
       const navType = params.type || (params.url ? 'url' : 'reload');
       const waitUntil = params.waitUntil || 'complete';
       const timeoutMs = params.timeoutMs || 15000;
@@ -937,12 +1027,18 @@ async function handleRpc(action, params) {
     case 'get_page_data':
     case 'query': {
       const tab = await resolveTab(params.tabId);
+      if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+        await keepTabAwake(tab.id);
+      }
       return await handleMultiFrameObservation(tab, action, params);
     }
 
     case 'console':
     case 'network': {
       const tab = await resolveTab(params.tabId);
+      if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+        await keepTabAwake(tab.id);
+      }
       return await handleConsoleOrNetwork(tab, action, params);
     }
 
@@ -958,6 +1054,9 @@ async function handleRpc(action, params) {
     case 'wait':
     case 'storage': {
       const tab = await resolveTab(params.tabId);
+      if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+        await keepTabAwake(tab.id);
+      }
       return await handleTargetedAction(tab, action, params);
     }
 
