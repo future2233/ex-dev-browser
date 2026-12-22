@@ -1,0 +1,36 @@
+# haiguan-agent-template / Pi SDK Agent Harness MCP Configuration Example
+# Prerequisites: start Streamable HTTP MCP server on the host where Chrome / QiAnXin runs:
+#   node <DEPLOY_DIR>/mcp-server/http-server.mjs --port 19366 --mcp-port 19367
+# For Docker Linux containers reaching a local Windows/macOS host bridge, replace 127.0.0.1
+# with host.docker.internal (and bind --host 0.0.0.0 with EX_DEV_TOKEN enabled).
+# Note: Only enable this on local/trusted workstations; never expose unauthenticated bridge ports to untrusted LANs.
+
+servers:
+  ex-dev-browser:
+    transport: http
+    url: http://127.0.0.1:19367/mcp
+    required: false
+    allow_tools:
+      - browser_status
+      - browser_list_tabs
+      - browser_open_tab
+      - browser_activate_tab
+      - browser_close_tab
+      - browser_navigate
+      - browser_snapshot
+      - browser_get_page_data
+      - browser_query
+      - browser_click
+      - browser_fill
+      - browser_select
+      - browser_check
+      - browser_hover
+      - browser_press_key
+      - browser_scroll
+      - browser_drag
+      - browser_upload_file
+      - browser_wait
+      - browser_screenshot
+      - browser_storage
+      - browser_console
+      - browser_network

@@ -1,0 +1,81 @@
+---
+name: ex-dev-browser
+description: >-
+  Operate live authenticated web pages and intranet systems via the ex-dev-browser MCP server
+  (compatible with both Google Chrome 116+ MV3 and QiAnXin QaxBrowser Chrome 80/90/102 MV2)
+  without CDP debugging ports. Use for dynamic DOM/iframe/Shadow DOM reading, form filling,
+  custom dropdowns/cascaders, file uploads, screenshots, and passive console/network inspection.
+---
+
+# Ex-Dev Browser Operations (`ex-dev-browser`)
+
+Use `ex-dev-browser` to inspect and operate live tabs in the user's running browser (Google Chrome 116+ MV3 or QiAnXin可信浏览器 Chrome 80/90/102 MV2) through the local `127.0.0.1:19366` bridge, with zero `--remote-debugging-port` flags and zero `chrome.debugger` banners.
+
+Full parameter reference for all 23 tools and HTTP `/rpc` equivalents: [references/tools-quickref.md](./references/tools-quickref.md).
+
+## 1. Pre-flight & Connection Verification
+
+1. **Always check connectivity first**: call `browser_status` and `browser_list_tabs`.
+   - Confirm `bridge.extensionConnected === true` and inspect `extension.manifestVersion` (`3` = Chrome 116+ MV3, `2` = QiAnXin / Chrome 80+ MV2).
+   - If not connected: tell the user to open `chrome://extensions/` (Chrome) or `se://extensions/` (QiAnXin), confirm **Ex-Dev Bridge** is enabled and shows green `ON`, and ensure only one browser is actively connected to port `19366` (or configure an alternate port).
+2. **Reuse existing logged-in tabs**: pick the matching `tabId` from `browser_list_tabs` whenever the target site is already open.
+3. **Avoid stealing desktop focus**: when opening a new page for automated lookup, pass `browser_open_tab({ url, backgroundWindow: true, keepAwake: true })`. This reuses a dedicated unfocused worker window and sets `autoDiscardable: false`.
+4. **Watch Windows Window Occlusion**: check `visibilityState` and `likelyOccluded` returned by `browser_status`, `browser_snapshot`, or `browser_get_page_data`.
+   - Standard DOM reads/clicks work even when occluded, because `browser_wait` and `waitAfterMs` run inside the extension background runtime rather than throttled page timers.
+   - Canvas / WebGL / `requestAnimationFrame`-driven pages (e.g. online docs, complex virtual lists) and `browser_screenshot` pause when 100% covered or minimized. If `likelyOccluded: true` stalls rendering, call `browser_activate_tab({ tabId, focusWindow: true })` or ask the user to expose/unminimize the window (or start browser with `--disable-backgrounding-occluded-windows`).
+
+## 2. Dynamic Perception & Full Data Extraction
+
+Prefer structured, targeted reads over dumping raw HTML:
+
+1. **`browser_snapshot`** — Primary action-planning call.
+   - Scans main document, accessible child `iframe`s, and open Shadow DOM.
+   - Returns cross-frame refs (`f0:e12`, `f3:e4`) and hoists open dialogs/dropdowns/menus to `overlays`.
+   - Narrow noisy pages with `rootSelector` (e.g., a modal or form panel) or `includeTextOutline: true`.
+2. **`browser_get_page_data`** — Complete structured extraction.
+   - Choose only needed `sections` (`meta`, `text`, `markdown`, `forms`, `tables`, `links`, `images`, `overlays`, `html`) and scope with `selector` when inspecting a specific card/table/panel.
+   - When `hasMore: true`, paginate cleanly using `offset: nextOffset` until complete—never truncate silently.
+3. **`browser_query`** — Surgical cross-frame lookup by CSS (supports `>>>` to pierce open Shadow DOM), `xpath`, `text` + `exact`, `role`, or `tag`. Returns fresh `ref`s ready for interaction.
+
+## 3. Interaction Playbook
+
+Always locate targets by fresh `ref` from `browser_snapshot` / `browser_query`, or by stable CSS / XPath / text+role:
+
+- **Clicking (`browser_click`)**: supports `left`/`right`/`middle`, `clickCount: 2`, `modifiers`, and viewport `(x, y)`. Inspect returned `urlChanged` and `newOverlays` immediately after clicking.
+- **Text input (`browser_fill`)**:
+  - `mode: "set"` (default): fast React/Vue controlled-input compatible setter.
+  - `mode: "type"`: character-by-character keyboard events for search/autocomplete boxes.
+  - `mode: "append"` or `clear: false`: preserve existing text (critical for rich `contenteditable` editors).
+- **Dropdowns & Cascaders (`browser_select`)**:
+  - Works on BOTH native `<select>` (`optionText` / `value` / `optionIndex`) AND custom UI library dropdowns (Element Plus, Ant Design, searchable comboboxes, multi-level cascaders via `optionPath: ["一级", "二级", "三级"]` + optional `searchText`).
+  - Pass `forceDynamic: true` if a custom widget hides a dummy `<select>` underneath.
+- **Checkboxes / Switches (`browser_check`)**: idempotent `checked: true | false`.
+- **Hover menus (`browser_hover`)**: triggers hover tooltips/submenus and reports newly visible overlays.
+- **Keyboard, Scroll, Drag, Upload**:
+  - `browser_press_key` (`Enter`, `Escape`, `Tab`, arrow keys, shortcuts with `modifiers`).
+  - `browser_scroll` (`intoView: true` on target, or container `direction` / `position: "top" | "bottom"`).
+  - `browser_drag` (dispatches Pointer/Mouse interpolation + HTML5 `DragEvent`).
+  - `browser_upload_file` (`filePaths`: attaches local files via `DataTransfer` directly to `<input type="file">`, no OS file picker).
+- **Deterministic Waiting (`browser_wait`)**:
+  - Prefer condition waits over blind sleeps: `selector` + `state` (`visible`/`attached`/`hidden`/`detached`), `text`, `urlContains`/`urlRegex`, or `domStableMs` (ideal after SPA tab switches or search queries).
+
+## 4. Zero-CDP Console & Network Observability
+
+- **`browser_console`**: reads passively buffered `log`/`info`/`warn`/`error`/`debug` and uncaught `pageerror` / unhandled promise rejections across frames (never triggers object getters).
+- **`browser_network`**: dual-source passive capture:
+  - `apiRequests` (`source="api"` or `"all"`): `fetch` / `XHR` request & JSON/text response bodies (automatically skips `text/event-stream` SSE so streaming apps are never blocked).
+  - `browserRequests` (`source="webRequest"` or `"all"`): browser-level status codes, response headers, and `net::ERR_*` failures via `chrome.webRequest`.
+- **MV2 (QiAnXin Browser) Nuance**:
+  - On MV2, `page-hook.js` is injected via `page-hook-loader.js` into the page's MAIN world. If a target site enforces an ultra-strict `script-src` CSP that blocks extension `<script src>` tags, `hookActive` may remain `false`; in that case, use `browser_network({ source: "webRequest" })` for HTTP diagnostics—all DOM reading, interaction, and screenshot tools remain 100% unaffected.
+  - Already-open tabs before extension load receive on-demand injection on first `browser_console` / `browser_network` call (capturing events emitted thereafter).
+
+## 5. QiAnXin Browser & Restricted Pages Guardrails
+
+- Internal browser URLs (`chrome://`, `se://`, `qax://`, `360se://`, `chrome-extension://`, `edge://`, `devtools://`) cannot be scripted and are intentionally rejected.
+- If the user runs **both** Google Chrome and QiAnXin Browser simultaneously, the local bridge keeps one active extension WebSocket per port. Either pause the unused browser's extension toggle in its popup, or run a second bridge/MCP instance on another port (e.g., `--port 19368`) and match that port in the extension's options page.
+
+## 6. Safety & Human-in-the-Loop Discipline
+
+1. **Never bypass login, CAPTCHA, slider verification, or anti-bot gates**: pause immediately and ask the user to complete verification directly in their visible browser window.
+2. **Confirm before destructive or external write actions**: before submitting official forms, deleting records, sending messages/outreach, or changing production settings, summarize the intended changes and get explicit user approval unless already authorized.
+3. **Verify real side effects**: after any write/click action, confirm the updated DOM (`browser_get_page_data` / `browser_query`), API response (`browser_network`), or visual result (`browser_screenshot`).

@@ -9,13 +9,15 @@
   },
   "scripts": {
     "mcp": "node ./mcp/index.mjs",
+    "mcp:http": "node ./mcp/http-server.mjs",
     "bridge": "node ./mcp/standalone-bridge.mjs",
     "pack:crx": "node ./scripts/pack-crx.mjs",
     "pack:mv2": "node ./scripts/pack-crx.mjs --target mv2",
     "pack:all": "node ./scripts/pack-crx.mjs --target all",
-    "build": "npm run pack:all",
+    "pack:deploy": "node ./scripts/pack-deploy.mjs",
+    "build": "npm run pack:deploy",
     "test": "node --test ./tests/*.test.mjs",
-    "verify": "node --check ./extension/background.js && node --check ./extension/content.js && node --check ./extension/page-hook.js && node --check ./extension/popup.js && node --check ./extension/options.js && node --check ./extension-mv2/page-hook-loader.js && node --check ./mcp/index.mjs && node --check ./mcp/bridge.mjs && node --check ./mcp/tools.mjs && node --check ./mcp/standalone-bridge.mjs && node --check ./scripts/pack-crx.mjs && npm test"
+    "verify": "node --check ./extension/background.js && node --check ./extension/content.js && node --check ./extension/page-hook.js && node --check ./extension/popup.js && node --check ./extension/options.js && node --check ./extension-mv2/page-hook-loader.js && node --check ./mcp/index.mjs && node --check ./mcp/http-server.mjs && node --check ./mcp/bridge.mjs && node --check ./mcp/tools.mjs && node --check ./mcp/standalone-bridge.mjs && node --check ./scripts/pack-crx.mjs && node --check ./scripts/pack-deploy.mjs && npm test"
   },
   "engines": {
     "node": ">=20.0.0"

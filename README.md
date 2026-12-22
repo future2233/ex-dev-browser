@@ -45,12 +45,17 @@ ex-dev/
 │   └── page-hook-loader.js     # document_start 主世界脚本注入器（替代 MV3 world: "MAIN"）
 ├── mcp/
 │   ├── index.mjs               # MCP stdio 服务入口（自动 Host/Proxy 模式）
+│   ├── http-server.mjs         # MCP Streamable HTTP 服务入口（/mcp + /health，适配 HTTP MCP Harness）
 │   ├── bridge.mjs              # 本机 WS + HTTP(/health, /rpc) 桥接与安全校验层
 │   ├── tools.mjs               # 23 个 MCP 工具注册与 zod Schema
 │   ├── pinned-extension.json   # Bridge 默认信任的固定扩展 ID
 │   └── standalone-bridge.mjs   # 可选独立常驻 Bridge 入口
+├── skills/
+│   └── ex-dev-browser/         # 通用 Agent Harness Skill（SKILL.md + 23 工具速查表）
+├── harness/                    # 各主流 Harness 接入配置模板与 Windows 一键装载脚本
 ├── scripts/
-│   └── pack-crx.mjs            # MV3 规范校验 + 纯 Node CRX3 / ZIP / 解压包一键打包脚本
+│   ├── pack-crx.mjs            # MV3/MV2 规范校验 + 纯 Node CRX3 / ZIP / 解压包打包脚本
+│   └── pack-deploy.mjs         # 一体化离线部署包打包脚本（双版本扩展 + 离线 MCP + Skill + Harness 配置）
 ├── tests/
 │   ├── background-worker.test.mjs # 独立后台工作窗口、防休眠 autoDiscardable 与重连闭环测试
 │   ├── dom-engine.test.mjs        # 动态采集、Shadow DOM、异步多级下拉与全类型交互测试
@@ -78,13 +83,18 @@ npm install
 npm run pack:crx
 # 仅打包奇安信 / Chrome 80+ MV2 通用版
 npm run pack:mv2
-# 一次性同时生成 MV3 + MV2 双版本
+# 一次性同时生成 MV3 + MV2 双版本扩展
 npm run pack:all
+# 一键生成一体化离线部署包（含 MV2/MV3 扩展 + 离线自包含 MCP + Skill + Harness 配置模板 + ZIP/SHA256）
+npm run pack:deploy
 ```
 
-执行 `npm run pack:all` 后，会在 `dist/` 生成：
-- **Chrome 116+ MV3 产物**：`dist/extension/`、`dist/ex-dev-extension-v<version>.crx`、`dist/ex-dev-extension-v<version>.zip`
-- **奇安信 / Chrome 80+ MV2 产物**：`dist/extension-mv2/`、`dist/ex-dev-extension-mv2-v<version>.crx`、`dist/ex-dev-extension-mv2-v<version>.zip`（使用同一私钥签名，固定扩展 ID 同样为 `gnojeeekamejlghchhoghkenekifecpa`，免配置直连本地 Bridge）
+执行 `npm run pack:deploy` 后，会在 `dist/` 生成完整离线交付物：
+- `dist/ex-dev-deploy-v<version>/` 与 `dist/ex-dev-deploy-v<version>.zip`（+ `.sha256`）：
+  - `extension-mv2/`、`extension-mv3/` 与 `packages/*.crx`（奇安信 MV2 与 Chrome 116+ MV3 双版本）
+  - `mcp-server/`（自带生产 `node_modules`，离线直跑 `index.mjs` stdio / `http-server.mjs` Streamable HTTP / `standalone-bridge.mjs`）
+  - `skills/ex-dev-browser/`（通用 Harness `SKILL.md` 与 23 工具速查表）
+  - `harness-configs/`（Antigravity / Claude / Cursor / `haiguan-agent-template` 模板 + Windows 一键装载脚本 `setup-harness.ps1`）
 
 ### 2. 在 Chrome / 奇安信浏览器中安装扩展
 

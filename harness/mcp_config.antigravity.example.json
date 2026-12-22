@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ex-dev-browser": {
+      "command": "node",
+      "args": [
+        "<DEPLOY_DIR>/mcp-server/index.mjs",
+        "--port",
+        "19366"
+      ]
+    }
+  }
+}

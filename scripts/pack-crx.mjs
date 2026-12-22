@@ -119,6 +119,7 @@ function collectFiles(baseDir, currentDir = baseDir, acc = []) {
 export function createZipBuffer(dirPath, options = {}) {
   const files = collectFiles(dirPath);
   const overrides = options.overrides || {};
+  const prefix = options.prefix || '';
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -129,7 +130,8 @@ export function createZipBuffer(dirPath, options = {}) {
       : fs.readFileSync(file.fullPath);
     const stat = fs.statSync(file.fullPath);
     const { dosTime, dosDate } = toDosDateTime(stat.mtime);
-    const nameBuf = Buffer.from(file.relPosix, 'utf8');
+    const entryName = prefix + file.relPosix;
+    const nameBuf = Buffer.from(entryName, 'utf8');
     const checksum = crc32(raw);
 
     // Store already-compressed PNGs, deflate text/JS/JSON/CSS/HTML
