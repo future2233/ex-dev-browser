@@ -1,8 +1,54 @@
-const EXTENSION_VERSION = chrome.runtime.getManifest?.().version || '1.0.0';
+const MANIFEST = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
+  ? chrome.runtime.getManifest()
+  : {};
+const EXTENSION_VERSION = MANIFEST.version || '1.0.0';
+const MANIFEST_VERSION = Number(MANIFEST.manifest_version) || 3;
+const IS_MV2 = MANIFEST_VERSION === 2;
 const ALARM_NAME = 'ex-dev-watchdog';
 const STORAGE_KEY = 'exDevConfig';
 const MAX_LOGS = 40;
 const MAX_WEB_REQUESTS_PER_TAB = 200;
+
+function callChrome(target, methodName, ...args) {
+  const fn = target && target[methodName];
+  if (typeof fn !== 'function') {
+    return Promise.reject(new Error(`Chrome API "${methodName}" is unavailable`));
+  }
+  // Preserve native MV3 Promise path untouched on Chrome 116+
+  if (!IS_MV2) {
+    return Promise.resolve().then(() => fn.apply(target, args));
+  }
+  // MV2 (Chrome 80/90/102 / QiAnXin): chrome.* APIs rely on callback + runtime.lastError
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, res) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(res);
+    };
+    const callback = (result) => {
+      const lastErr = chrome.runtime && chrome.runtime.lastError;
+      if (lastErr) {
+        finish(new Error(lastErr.message || String(lastErr)));
+      } else {
+        finish(null, result);
+      }
+    };
+    try {
+      const maybePromise = fn.call(target, ...args, callback);
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then((res) => finish(null, res), (err) => finish(err));
+      }
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+function getActionApi() {
+  return chrome.action || chrome.browserAction || null;
+}
 
 const DEFAULT_CONFIG = {
   host: '127.0.0.1',
@@ -109,7 +155,7 @@ function setupWebRequestListeners() {
 async function keepTabAwake(tabId) {
   if (typeof tabId !== 'number') return false;
   try {
-    await chrome.tabs.update(tabId, { autoDiscardable: false });
+    await callChrome(chrome.tabs, 'update', tabId, { autoDiscardable: false });
     return true;
   } catch {
     return false;
@@ -125,7 +171,7 @@ async function getWindowOcclusionMeta(tab, visibilityState) {
   let windowFocused = false;
   try {
     if (typeof tab.windowId === 'number' && chrome.windows && chrome.windows.get) {
-      const win = await chrome.windows.get(tab.windowId);
+      const win = await callChrome(chrome.windows, 'get', tab.windowId);
       if (win) {
         windowState = win.state || 'normal';
         windowFocused = Boolean(win.focused);
@@ -153,7 +199,7 @@ async function getWindowOcclusionMeta(tab, visibilityState) {
 async function ensureWorkerWindow(initialUrl = 'about:blank') {
   if (typeof workerWindowId === 'number') {
     try {
-      const existing = await chrome.windows.get(workerWindowId);
+      const existing = await callChrome(chrome.windows, 'get', workerWindowId);
       if (existing && typeof existing.id === 'number') {
         return { windowId: existing.id, createdWindow: false, initialTab: null };
       }
@@ -162,7 +208,7 @@ async function ensureWorkerWindow(initialUrl = 'about:blank') {
     }
   }
 
-  const created = await chrome.windows.create({
+  const created = await callChrome(chrome.windows, 'create', {
     url: initialUrl,
     focused: false,
     type: 'normal',
@@ -186,7 +232,7 @@ function logAction(entry) {
 
 async function loadConfig() {
   try {
-    const data = await chrome.storage.local.get(STORAGE_KEY);
+    const data = await callChrome(chrome.storage.local, 'get', STORAGE_KEY);
     if (data && data[STORAGE_KEY]) {
       config = { ...DEFAULT_CONFIG, ...data[STORAGE_KEY] };
     }
@@ -198,22 +244,24 @@ async function loadConfig() {
 
 async function saveConfig(partial) {
   config = { ...config, ...partial };
-  await chrome.storage.local.set({ [STORAGE_KEY]: config });
+  await callChrome(chrome.storage.local, 'set', { [STORAGE_KEY]: config });
   return config;
 }
 
 function updateBadge() {
+  const actionApi = getActionApi();
+  if (!actionApi) return;
   if (!config.enabled) {
-    chrome.action.setBadgeText({ text: 'OFF' });
-    chrome.action.setBadgeBackgroundColor({ color: '#64748b' });
+    actionApi.setBadgeText({ text: 'OFF' });
+    actionApi.setBadgeBackgroundColor({ color: '#64748b' });
     return;
   }
   if (connectionState === 'connected') {
-    chrome.action.setBadgeText({ text: 'ON' });
-    chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    actionApi.setBadgeText({ text: 'ON' });
+    actionApi.setBadgeBackgroundColor({ color: '#16a34a' });
   } else {
-    chrome.action.setBadgeText({ text: '...' });
-    chrome.action.setBadgeBackgroundColor({ color: '#d97706' });
+    actionApi.setBadgeText({ text: '...' });
+    actionApi.setBadgeBackgroundColor({ color: '#d97706' });
   }
 }
 
@@ -307,6 +355,7 @@ async function connect() {
       type: 'hello',
       client: 'chrome-extension',
       version: EXTENSION_VERSION,
+      manifestVersion: MANIFEST_VERSION,
       extensionId: chrome.runtime.id,
       token: config.token || ''
     });
@@ -397,7 +446,7 @@ async function connect() {
 
 function isRestrictedUrl(url) {
   if (!url) return false;
-  return /^(chrome|chrome-extension|edge|devtools|view-source|about:newtab|chrome-search):/i.test(url)
+  return /^(chrome|chrome-extension|edge|devtools|view-source|about:newtab|chrome-search|se|qax|360se):/i.test(url)
     || /^https?:\/\/chromewebstore\.google\.com\//i.test(url)
     || /^https?:\/\/chrome\.google\.com\/webstore/i.test(url);
 }
@@ -409,19 +458,19 @@ function isFrameScriptableUrl(url) {
 
 async function resolveTab(tabId) {
   if (typeof tabId === 'number') {
-    const tab = await chrome.tabs.get(tabId);
+    const tab = await callChrome(chrome.tabs, 'get', tabId);
     if (!tab) throw new Error(`Tab ${tabId} not found`);
     return tab;
   }
-  const focusedTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const focusedTabs = await callChrome(chrome.tabs, 'query', { active: true, lastFocusedWindow: true });
   if (focusedTabs && focusedTabs.length > 0) {
     return focusedTabs[0];
   }
-  const anyActive = await chrome.tabs.query({ active: true });
+  const anyActive = await callChrome(chrome.tabs, 'query', { active: true });
   if (anyActive && anyActive.length > 0) {
     return anyActive[0];
   }
-  const allTabs = await chrome.tabs.query({});
+  const allTabs = await callChrome(chrome.tabs, 'query', {});
   if (allTabs && allTabs.length > 0) {
     return allTabs[0];
   }
@@ -437,7 +486,7 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
       chrome.tabs.onUpdated.removeListener(onUpdated);
       clearTimeout(timer);
       try {
-        const tab = await chrome.tabs.get(tabId);
+        const tab = await callChrome(chrome.tabs, 'get', tabId);
         resolve({ tab, timedOut });
       } catch {
         resolve({ tab: null, timedOut });
@@ -453,7 +502,7 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
     chrome.tabs.onUpdated.addListener(onUpdated);
     const timer = setTimeout(() => done(true), Math.max(500, timeoutMs));
 
-    chrome.tabs.get(tabId).then((tab) => {
+    callChrome(chrome.tabs, 'get', tabId).then((tab) => {
       if (tab && tab.status === 'complete') {
         // Give navigation a brief moment in case update just started
       }
@@ -461,19 +510,43 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
+async function injectContentScript(tabId, frameId) {
+  if (!IS_MV2 && chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+    await callChrome(chrome.scripting, 'executeScript', {
+      target: { tabId, frameIds: [frameId] },
+      files: ['content.js']
+    });
+    return;
+  }
+  if (chrome.tabs && typeof chrome.tabs.executeScript === 'function') {
+    await callChrome(chrome.tabs, 'executeScript', tabId, {
+      frameId,
+      file: 'content.js',
+      runAt: 'document_idle',
+      matchAboutBlank: true
+    });
+    return;
+  }
+  if (chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+    await callChrome(chrome.scripting, 'executeScript', {
+      target: { tabId, frameIds: [frameId] },
+      files: ['content.js']
+    });
+    return;
+  }
+  throw new Error('No script injection API available');
+}
+
 async function sendToFrame(tabId, frameId, action, params = {}) {
   const payload = { __exDev: true, action, params };
   try {
-    const res = await chrome.tabs.sendMessage(tabId, payload, { frameId });
+    const res = await callChrome(chrome.tabs, 'sendMessage', tabId, payload, { frameId });
     return res;
   } catch (err) {
     const msg = String(err && err.message ? err.message : err);
     if (msg.includes('Receiving end does not exist') || msg.includes('Could not establish connection')) {
-      await chrome.scripting.executeScript({
-        target: { tabId, frameIds: [frameId] },
-        files: ['content.js']
-      });
-      return await chrome.tabs.sendMessage(tabId, payload, { frameId });
+      await injectContentScript(tabId, frameId);
+      return await callChrome(chrome.tabs, 'sendMessage', tabId, payload, { frameId });
     }
     throw err;
   }
@@ -481,7 +554,7 @@ async function sendToFrame(tabId, frameId, action, params = {}) {
 
 async function getTabFrames(tabId, maxFrames = 15) {
   try {
-    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    const frames = await callChrome(chrome.webNavigation, 'getAllFrames', { tabId });
     if (!Array.isArray(frames) || frames.length === 0) {
       return [{ frameId: 0, parentFrameId: -1, url: '' }];
     }
@@ -651,12 +724,26 @@ async function handleMultiFrameObservation(tab, action, params) {
 
 async function ensurePageHookInFrame(tabId, frameId) {
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
-      world: 'MAIN',
-      files: ['page-hook.js']
-    });
-    return true;
+    if (!IS_MV2 && chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+      await callChrome(chrome.scripting, 'executeScript', {
+        target: { tabId, frameIds: [frameId] },
+        world: 'MAIN',
+        files: ['page-hook.js']
+      });
+      return true;
+    }
+    if (chrome.tabs && typeof chrome.tabs.executeScript === 'function') {
+      await callChrome(chrome.tabs, 'executeScript', tabId, {
+        frameId,
+        file: 'page-hook-loader.js',
+        runAt: 'document_start',
+        matchAboutBlank: true
+      });
+      // Give the injected <script src="chrome-extension://.../page-hook.js"> a moment to execute
+      await swSleep(60);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -873,7 +960,7 @@ async function handleWaitAction(tab, params = {}) {
   while (Date.now() - start <= timeoutMs) {
     if (onlyUrlCondition) {
       try {
-        const curTab = await chrome.tabs.get(tab.id);
+        const curTab = await callChrome(chrome.tabs, 'get', tab.id);
         const curUrl = curTab?.url || '';
         const okContains = !params.urlContains || curUrl.includes(params.urlContains);
         const okRegex = !urlRegex || urlRegex.test(curUrl);
@@ -966,7 +1053,7 @@ async function handleActionWithSwWait(tab, action, params = {}) {
     // Frame may have navigated after click/Enter; update URL from tabs API cleanly
     if (action === 'click') {
       try {
-        const refreshed = await chrome.tabs.get(tab.id);
+        const refreshed = await callChrome(chrome.tabs, 'get', tab.id);
         if (refreshed && refreshed.url) {
           result.currentUrl = refreshed.url;
           if (typeof beforeUrl === 'string') {
@@ -1069,6 +1156,7 @@ async function handleRpc(action, params) {
       }
       return {
         extensionVersion: EXTENSION_VERSION,
+        manifestVersion: MANIFEST_VERSION,
         extensionId: chrome.runtime.id,
         connectionState,
         bridgeHost: config.host,
@@ -1080,10 +1168,10 @@ async function handleRpc(action, params) {
     }
 
     case 'list_tabs': {
-      const tabs = await chrome.tabs.query({});
+      const tabs = await callChrome(chrome.tabs, 'query', {});
       let focusedWindowId = null;
       try {
-        const win = await chrome.windows.getLastFocused();
+        const win = await callChrome(chrome.windows, 'getLastFocused');
         focusedWindowId = win?.id ?? null;
       } catch {
         // ignore
@@ -1123,7 +1211,7 @@ async function handleRpc(action, params) {
           created = winInfo.initialTab;
         } else {
           const activeInWorker = params.active === true;
-          created = await chrome.tabs.create({
+          created = await callChrome(chrome.tabs, 'create', {
             windowId: winInfo.windowId,
             url,
             active: activeInWorker
@@ -1135,7 +1223,7 @@ async function handleRpc(action, params) {
         if (typeof params.windowId === 'number') {
           createOpts.windowId = params.windowId;
         }
-        created = await chrome.tabs.create(createOpts);
+        created = await callChrome(chrome.tabs, 'create', createOpts);
       }
 
       let keptAwake = false;
@@ -1151,7 +1239,7 @@ async function handleRpc(action, params) {
         timedOut = waited.timedOut;
       } else if (keptAwake) {
         try {
-          finalTab = await chrome.tabs.get(created.id);
+          finalTab = await callChrome(chrome.tabs, 'get', created.id);
         } catch {
           // ignore
         }
@@ -1171,15 +1259,15 @@ async function handleRpc(action, params) {
 
     case 'activate_tab': {
       const tab = await resolveTab(params.tabId);
-      await chrome.tabs.update(tab.id, { active: true });
+      await callChrome(chrome.tabs, 'update', tab.id, { active: true });
       if (params.focusWindow !== false && typeof tab.windowId === 'number') {
         try {
-          await chrome.windows.update(tab.windowId, { focused: true });
+          await callChrome(chrome.windows, 'update', tab.windowId, { focused: true });
         } catch {
           // ignore
         }
       }
-      const updated = await chrome.tabs.get(tab.id);
+      const updated = await callChrome(chrome.tabs, 'get', tab.id);
       return {
         tabId: updated.id,
         windowId: updated.windowId,
@@ -1191,7 +1279,7 @@ async function handleRpc(action, params) {
 
     case 'close_tab': {
       const tab = await resolveTab(params.tabId);
-      await chrome.tabs.remove(tab.id);
+      await callChrome(chrome.tabs, 'remove', tab.id);
       return { closed: true, tabId: tab.id, url: tab.url || '' };
     }
 
@@ -1206,18 +1294,18 @@ async function handleRpc(action, params) {
 
       if (navType === 'url') {
         if (!params.url) throw new Error('navigate type="url" requires url');
-        await chrome.tabs.update(tab.id, { url: params.url });
+        await callChrome(chrome.tabs, 'update', tab.id, { url: params.url });
       } else if (navType === 'reload') {
-        await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.ignoreCache) });
+        await callChrome(chrome.tabs, 'reload', tab.id, { bypassCache: Boolean(params.ignoreCache) });
       } else if (navType === 'back') {
-        await chrome.tabs.goBack(tab.id);
+        await callChrome(chrome.tabs, 'goBack', tab.id);
       } else if (navType === 'forward') {
-        await chrome.tabs.goForward(tab.id);
+        await callChrome(chrome.tabs, 'goForward', tab.id);
       } else {
         throw new Error(`Unsupported navigate type: ${navType}`);
       }
 
-      let finalTab = await chrome.tabs.get(tab.id);
+      let finalTab = await callChrome(chrome.tabs, 'get', tab.id);
       let timedOut = false;
       if (waitUntil !== 'none') {
         const waited = await waitForTabComplete(tab.id, timeoutMs);
@@ -1237,7 +1325,7 @@ async function handleRpc(action, params) {
     case 'screenshot': {
       const tab = await resolveTab(params.tabId);
       if (!tab.active && params.activateIfNeeded !== false) {
-        await chrome.tabs.update(tab.id, { active: true });
+        await callChrome(chrome.tabs, 'update', tab.id, { active: true });
         await new Promise((r) => setTimeout(r, 150));
       }
       const format = params.format === 'jpeg' ? 'jpeg' : 'png';
@@ -1245,7 +1333,7 @@ async function handleRpc(action, params) {
       if (format === 'jpeg' && typeof params.quality === 'number') {
         options.quality = Math.min(100, Math.max(1, Math.round(params.quality)));
       }
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, options);
+      const dataUrl = await callChrome(chrome.tabs, 'captureVisibleTab', tab.windowId, options);
       const commaIdx = dataUrl.indexOf(',');
       const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
       return {
@@ -1353,7 +1441,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 function ensureWatchdogAlarm() {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+  if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: IS_MV2 ? 1 : 0.5 });
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {

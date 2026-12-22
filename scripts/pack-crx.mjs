@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const EXT_SRC_DIR = path.join(ROOT_DIR, 'extension');
+const EXT_MV2_OVERLAY_DIR = path.join(ROOT_DIR, 'extension-mv2');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const KEYS_DIR = path.join(ROOT_DIR, '.keys');
 const DEFAULT_KEY_PATH = path.join(KEYS_DIR, 'ex-dev.pem');
@@ -213,8 +214,13 @@ export function validateExtensionDir(extDir, pkgJsonPath = path.join(ROOT_DIR, '
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const pkg = fs.existsSync(pkgJsonPath) ? JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) : null;
 
-  if (manifest.manifest_version !== 3) {
-    errors.push('manifest_version must be 3');
+  if (manifest.manifest_version !== 2 && manifest.manifest_version !== 3) {
+    errors.push('manifest_version must be 2 or 3');
+  }
+  const isMv2 = manifest.manifest_version === 2;
+  const actionConfig = isMv2 ? manifest.browser_action : manifest.action;
+  if (!actionConfig) {
+    errors.push(isMv2 ? 'MV2 manifest must declare "browser_action"' : 'MV3 manifest must declare "action"');
   }
   if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(manifest.version || '')) {
     errors.push(`Invalid manifest.version: ${manifest.version}`);
@@ -225,10 +231,34 @@ export function validateExtensionDir(extDir, pkgJsonPath = path.join(ROOT_DIR, '
   if ((manifest.permissions || []).includes('debugger')) {
     errors.push('manifest must not declare "debugger" permission');
   }
+  if (isMv2) {
+    if (manifest.host_permissions) {
+      errors.push('MV2 manifest must not declare "host_permissions" (put host patterns in "permissions")');
+    }
+    if ((manifest.permissions || []).includes('scripting')) {
+      errors.push('MV2 manifest must not declare MV3-only "scripting" permission');
+    }
+    if (typeof manifest.content_security_policy !== 'string') {
+      errors.push('MV2 manifest must declare string "content_security_policy"');
+    }
+    for (const cs of manifest.content_scripts || []) {
+      if (cs.world) {
+        errors.push('MV2 content_scripts must not declare MV3-only "world" field');
+      }
+    }
+    for (const res of manifest.web_accessible_resources || []) {
+      if (typeof res !== 'string') {
+        errors.push('MV2 web_accessible_resources entries must be string paths');
+        continue;
+      }
+      const abs = path.join(extDir, res);
+      if (!fs.existsSync(abs)) errors.push(`Missing web_accessible_resource: ${res}`);
+    }
+  }
 
   // Check default_locale & __MSG_*__ placeholders
   const i18nKeys = new Set();
-  for (const field of [manifest.name, manifest.short_name, manifest.description, manifest.action?.default_title]) {
+  for (const field of [manifest.name, manifest.short_name, manifest.description, actionConfig?.default_title]) {
     if (typeof field === 'string') {
       const m = /^__MSG_([A-Za-z0-9_]+)__$/.exec(field);
       if (m) i18nKeys.add(m[1]);
@@ -264,7 +294,7 @@ export function validateExtensionDir(extDir, pkgJsonPath = path.join(ROOT_DIR, '
   // Check referenced icons & PNG header + dimensions
   const iconRefs = new Set([
     ...Object.values(manifest.icons || {}),
-    ...Object.values(manifest.action?.default_icon || {})
+    ...Object.values(actionConfig?.default_icon || {})
   ]);
   for (const rel of iconRefs) {
     const abs = path.join(extDir, rel);
@@ -279,8 +309,8 @@ export function validateExtensionDir(extDir, pkgJsonPath = path.join(ROOT_DIR, '
     }
   }
 
-  // Check HTML pages for zero inline scripts/styles (strict MV3 CSP compliance)
-  for (const htmlRel of [manifest.action?.default_popup, manifest.options_ui?.page].filter(Boolean)) {
+  // Check HTML pages for zero inline scripts/styles (strict CSP compliance)
+  for (const htmlRel of [actionConfig?.default_popup, manifest.options_ui?.page].filter(Boolean)) {
     const abs = path.join(extDir, htmlRel);
     if (!fs.existsSync(abs)) {
       errors.push(`Missing HTML page: ${htmlRel}`);
@@ -288,17 +318,30 @@ export function validateExtensionDir(extDir, pkgJsonPath = path.join(ROOT_DIR, '
     }
     const html = fs.readFileSync(abs, 'utf8');
     if (/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(html)) {
-      errors.push(`Inline <script> forbidden by MV3 CSP in ${htmlRel}`);
+      errors.push(`Inline <script> forbidden by CSP in ${htmlRel}`);
     }
     if (/\son[a-z]+\s*=/i.test(html)) {
-      errors.push(`Inline event handler attribute forbidden by MV3 CSP in ${htmlRel}`);
+      errors.push(`Inline event handler attribute forbidden by CSP in ${htmlRel}`);
     }
   }
 
   // Check background & content scripts exist
-  if (manifest.background?.service_worker) {
+  if (!isMv2 && manifest.background?.service_worker) {
     const abs = path.join(extDir, manifest.background.service_worker);
     if (!fs.existsSync(abs)) errors.push(`Missing service_worker: ${manifest.background.service_worker}`);
+  }
+  if (isMv2) {
+    if (Array.isArray(manifest.background?.scripts)) {
+      for (const scriptRel of manifest.background.scripts) {
+        const abs = path.join(extDir, scriptRel);
+        if (!fs.existsSync(abs)) errors.push(`Missing background script: ${scriptRel}`);
+      }
+    } else if (manifest.background?.page) {
+      const abs = path.join(extDir, manifest.background.page);
+      if (!fs.existsSync(abs)) errors.push(`Missing background page: ${manifest.background.page}`);
+    } else {
+      errors.push('MV2 manifest must declare background.scripts or background.page');
+    }
   }
   for (const cs of manifest.content_scripts || []) {
     for (const js of cs.js || []) {
@@ -446,27 +489,34 @@ function pruneEmptyDirs(dirPath, rootDir) {
   }
 }
 
-function syncCleanExtension(srcDir, dstDir) {
-  // Update dist/extension IN PLACE without deleting the root directory itself
-  // (avoids breaking Windows directory handles if Chrome has loaded dist/extension unpacked)
+function syncCleanExtension(srcDir, dstDir, overlayDir = null) {
+  // Update dist/extension* IN PLACE without deleting the root directory itself
+  // (avoids breaking Windows directory handles if Chrome/QaxBrowser has loaded it unpacked)
   fs.mkdirSync(dstDir, { recursive: true });
-  const srcFiles = collectFiles(srcDir);
-  const expectedRel = new Set(srcFiles.map((f) => f.relPosix));
+  const fileMap = new Map();
+  for (const f of collectFiles(srcDir)) {
+    fileMap.set(f.relPosix, f.fullPath);
+  }
+  if (overlayDir && fs.existsSync(overlayDir)) {
+    for (const f of collectFiles(overlayDir)) {
+      fileMap.set(f.relPosix, f.fullPath);
+    }
+  }
 
-  // Remove only stale files that no longer exist in srcDir
+  // Remove only stale files that no longer exist in merged source set
   if (fs.existsSync(dstDir)) {
     for (const existing of collectFiles(dstDir)) {
-      if (!expectedRel.has(existing.relPosix)) {
+      if (!fileMap.has(existing.relPosix)) {
         fs.rmSync(existing.fullPath, { force: true });
       }
     }
     pruneEmptyDirs(dstDir, dstDir);
   }
 
-  for (const file of srcFiles) {
-    const outPath = path.join(dstDir, file.relPosix);
+  for (const [relPosix, srcPath] of fileMap.entries()) {
+    const outPath = path.join(dstDir, relPosix);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    const srcBuf = fs.readFileSync(file.fullPath);
+    const srcBuf = fs.readFileSync(srcPath);
     if (fs.existsSync(outPath)) {
       const dstBuf = fs.readFileSync(outPath);
       if (dstBuf.equals(srcBuf)) continue;
@@ -476,12 +526,18 @@ function syncCleanExtension(srcDir, dstDir) {
 }
 
 export function packExtension(options = {}) {
+  const target = options.target || 'mv3';
+  if (target !== 'mv3' && target !== 'mv2') {
+    throw new Error(`Unsupported pack target: ${target} (expected "mv3" or "mv2")`);
+  }
   const srcDir = options.srcDir || EXT_SRC_DIR;
+  const overlayDir = target === 'mv2' ? (options.overlayDir || EXT_MV2_OVERLAY_DIR) : null;
   const outDir = options.outDir || DIST_DIR;
   const keyPath = options.keyPath || DEFAULT_KEY_PATH;
 
-  const manifest = validateExtensionDir(srcDir);
-  const version = manifest.version;
+  if (target === 'mv2' && !fs.existsSync(overlayDir)) {
+    throw new Error(`Missing MV2 overlay directory at ${overlayDir}`);
+  }
 
   const { privateKey, generated } = ensureSigningKey(keyPath);
   const spkiDer = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
@@ -489,10 +545,19 @@ export function packExtension(options = {}) {
   const { extensionId } = computeExtensionIdFromSpki(spkiDer);
 
   fs.mkdirSync(outDir, { recursive: true });
-  const unpackedDir = path.join(outDir, 'extension');
-  syncCleanExtension(srcDir, unpackedDir);
+  const unpackedDir = path.join(outDir, target === 'mv2' ? 'extension-mv2' : 'extension');
+  syncCleanExtension(srcDir, unpackedDir, overlayDir);
 
-  // Pin public key into dist/extension/manifest.json so unpacked loading always keeps fixed extensionId
+  const manifest = validateExtensionDir(unpackedDir);
+  if (target === 'mv3' && manifest.manifest_version !== 3) {
+    throw new Error(`Expected manifest_version 3 for target "mv3", got ${manifest.manifest_version}`);
+  }
+  if (target === 'mv2' && manifest.manifest_version !== 2) {
+    throw new Error(`Expected manifest_version 2 for target "mv2", got ${manifest.manifest_version}`);
+  }
+  const version = manifest.version;
+
+  // Pin public key into unpacked manifest.json so unpacked loading always keeps fixed extensionId
   const unpackedManifest = { ...manifest, key: spkiBase64 };
   fs.writeFileSync(
     path.join(unpackedDir, 'manifest.json'),
@@ -508,11 +573,12 @@ export function packExtension(options = {}) {
   const { zipBuffer, files } = createZipBuffer(unpackedDir, {
     overrides: { 'manifest.json': storeManifestBuf }
   });
-  const zipPath = path.join(outDir, `ex-dev-extension-v${version}.zip`);
+  const suffix = target === 'mv2' ? '-mv2' : '';
+  const zipPath = path.join(outDir, `ex-dev-extension${suffix}-v${version}.zip`);
   fs.writeFileSync(zipPath, zipBuffer);
 
   const { crxBuffer } = buildCrx3Buffer(zipBuffer, privateKey);
-  const crxPath = path.join(outDir, `ex-dev-extension-v${version}.crx`);
+  const crxPath = path.join(outDir, `ex-dev-extension${suffix}-v${version}.crx`);
   fs.writeFileSync(crxPath, crxBuffer);
 
   // Sync pinned extensionId metadata for local MCP bridge when packing default project
@@ -525,6 +591,8 @@ export function packExtension(options = {}) {
   const sha256 = crypto.createHash('sha256').update(crxBuffer).digest('hex');
 
   return {
+    target,
+    manifestVersion: manifest.manifest_version,
     version,
     extensionId,
     publicKeyBase64: spkiBase64,
@@ -540,20 +608,17 @@ export function packExtension(options = {}) {
   };
 }
 
-// CLI entry
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  let keyPath = DEFAULT_KEY_PATH;
-  for (let i = 2; i < process.argv.length; i++) {
-    if (process.argv[i] === '--key' && process.argv[i + 1]) {
-      keyPath = path.resolve(process.argv[++i]);
-    } else if (process.argv[i].startsWith('--key=')) {
-      keyPath = path.resolve(process.argv[i].slice('--key='.length));
-    }
-  }
+export function packAllExtensions(options = {}) {
+  const mv3 = packExtension({ ...options, target: 'mv3' });
+  const mv2 = packExtension({ ...options, target: 'mv2', syncPinned: false });
+  return { mv3, mv2 };
+}
 
-  const res = packExtension({ keyPath });
-  console.log(JSON.stringify({
+function summarizePackResult(res) {
+  return {
     ok: true,
+    target: res.target,
+    manifestVersion: res.manifestVersion,
     version: res.version,
     extensionId: res.extensionId,
     fileCount: res.fileCount,
@@ -564,5 +629,35 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     keyGenerated: res.keyGenerated,
     crxBytes: res.verification.totalBytes,
     crxSha256: res.sha256
-  }, null, 2));
+  };
+}
+
+// CLI entry
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let keyPath = DEFAULT_KEY_PATH;
+  let target = 'mv3';
+  for (let i = 2; i < process.argv.length; i++) {
+    if (process.argv[i] === '--key' && process.argv[i + 1]) {
+      keyPath = path.resolve(process.argv[++i]);
+    } else if (process.argv[i].startsWith('--key=')) {
+      keyPath = path.resolve(process.argv[i].slice('--key='.length));
+    } else if (process.argv[i] === '--target' && process.argv[i + 1]) {
+      target = process.argv[++i];
+    } else if (process.argv[i].startsWith('--target=')) {
+      target = process.argv[i].slice('--target='.length);
+    }
+  }
+
+  if (target === 'all') {
+    const { mv3, mv2 } = packAllExtensions({ keyPath });
+    console.log(JSON.stringify({
+      ok: true,
+      target: 'all',
+      mv3: summarizePackResult(mv3),
+      mv2: summarizePackResult(mv2)
+    }, null, 2));
+  } else {
+    const res = packExtension({ keyPath, target });
+    console.log(JSON.stringify(summarizePackResult(res), null, 2));
+  }
 }

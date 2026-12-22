@@ -1,0 +1,64 @@
+{
+  "manifest_version": 2,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw4R/VFYx5s6bzPDZ2urWu3aYBAAVODcU/c0m3KrnOFidDJi/kNlAR2AMYjPxBamFQHxG2dtjsn+30RS+ymY77G/BHDcATmjndsUtdXJcQLPIm9mzyq7k8yutAmB1zzPBGCpQ0wl0FOsQ8BtGI3y/Xe5ZK1m/Kvi45wGrgXVJ8ufHMX1vP7EdGfzpPJiF3mv8vQFy7ywYJJ5lKM0PoT4Dn7ymS0EcBrX6B+1uNJ1BrZLqD/AEzN9g6t4Huh70McQSPnAKeY1Zn7Rtvay2IClPI6crUf8MLZNF+RTlISwunEQhPKFAuTbhhcEXZONZEAZfvOkToekimVm4NM3JMzXClQIDAQAB",
+  "name": "__MSG_extName__",
+  "short_name": "__MSG_extShortName__",
+  "version": "1.0.0",
+  "description": "__MSG_extDescription__",
+  "default_locale": "zh_CN",
+  "author": "ex-dev",
+  "minimum_chrome_version": "80",
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "alarms",
+    "storage",
+    "webNavigation",
+    "webRequest",
+    "<all_urls>"
+  ],
+  "content_security_policy": "script-src 'self'; object-src 'self'",
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "browser_action": {
+    "default_title": "__MSG_actionTitle__",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "web_accessible_resources": [
+    "page-hook.js"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page-hook-loader.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ]
+}

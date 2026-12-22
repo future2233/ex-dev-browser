@@ -1,3 +1,22 @@
+const IS_MV2 = Number(chrome.runtime?.getManifest?.().manifest_version || 3) === 2;
+
+function sendRuntimeMessage(payload) {
+  if (!IS_MV2) {
+    return chrome.runtime.sendMessage(payload);
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.runtime.sendMessage(payload, (res) => {
+        const lastErr = chrome.runtime && chrome.runtime.lastError;
+        if (lastErr) reject(new Error(lastErr.message || String(lastErr)));
+        else resolve(res);
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const enabledToggle = document.getElementById('enabledToggle');
@@ -71,7 +90,7 @@ function renderState(state) {
 
 async function refresh() {
   try {
-    const state = await chrome.runtime.sendMessage({ __exDevPopup: true, cmd: 'get_state' });
+    const state = await sendRuntimeMessage({ __exDevPopup: true, cmd: 'get_state' });
     renderState(state);
   } catch (err) {
     statusText.textContent = '后台未响应: ' + String(err.message || err);
@@ -87,7 +106,7 @@ saveBtn.addEventListener('click', async () => {
   }
   const token = tokenInput.value || '';
   const enabled = enabledToggle.checked;
-  await chrome.runtime.sendMessage({
+  await sendRuntimeMessage({
     __exDevPopup: true,
     cmd: 'update_config',
     config: { host, port, token, enabled }
@@ -98,7 +117,7 @@ saveBtn.addEventListener('click', async () => {
 });
 
 enabledToggle.addEventListener('change', async () => {
-  await chrome.runtime.sendMessage({
+  await sendRuntimeMessage({
     __exDevPopup: true,
     cmd: 'update_config',
     config: { enabled: enabledToggle.checked }
@@ -107,14 +126,14 @@ enabledToggle.addEventListener('change', async () => {
 });
 
 reconnectBtn.addEventListener('click', async () => {
-  await chrome.runtime.sendMessage({ __exDevPopup: true, cmd: 'reconnect' });
+  await sendRuntimeMessage({ __exDevPopup: true, cmd: 'reconnect' });
   feedback.textContent = '已触发重连';
   setTimeout(() => { feedback.textContent = ''; }, 2000);
   await refresh();
 });
 
 clearLogsBtn.addEventListener('click', async () => {
-  await chrome.runtime.sendMessage({ __exDevPopup: true, cmd: 'clear_logs' });
+  await sendRuntimeMessage({ __exDevPopup: true, cmd: 'clear_logs' });
   await refresh();
 });
 

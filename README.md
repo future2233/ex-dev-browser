@@ -31,15 +31,18 @@ flowchart LR
 
 ```text
 ex-dev/
-├── extension/                  # Chrome MV3 扩展源码（支持免构建加载或打包 CRX3）
+├── extension/                  # Chrome MV3 扩展源码（面向 Chrome 116+，支持免构建加载或打包 CRX3）
 │   ├── manifest.json           # 标准 MV3 清单（固定公钥 key、i18n、strict CSP、min Chrome 116）
 │   ├── _locales/               # 中/英双语本地化（zh_CN / en）
-│   ├── background.js           # Service Worker：WS 自动重连保活、多帧聚合、webRequest 监听、标签页与截图调度
-│   ├── content.js              # 动态 DOM / open Shadow DOM 采集与全类型交互引擎
-│   ├── page-hook.js            # document_start MAIN-world 被动钩子：Console/异常与 Fetch/XHR 响应体环形缓冲
+│   ├── background.js           # 后台脚本（MV3 SW / MV2 常驻页双兼容）：WS 重连保活、多帧聚合、webRequest、标签页调度
+│   ├── content.js              # 动态 DOM / open Shadow DOM 采集与全类型交互引擎（Chrome 80+ 兼容）
+│   ├── page-hook.js            # MAIN-world 被动钩子：Console/异常与 Fetch/XHR 响应体环形缓冲
 │   ├── popup.html/css/js       # 简洁弹窗：配对状态、扩展 ID、一键启停、折叠高级设置与操作日志
 │   ├── options.html/css/js     # 完整选项页：连接参数、扩展元信息、恢复默认与审计日志
 │   └── icons/                  # 16 / 32 / 48 / 128 标准 PNG 图标
+├── extension-mv2/              # MV2 通用兼容覆盖层（面向奇安信可信浏览器 / Chrome 80 / 90 / 102）
+│   ├── manifest.json           # 标准 MV2 清单（常驻后台页、browser_action、web_accessible_resources、min Chrome 80）
+│   └── page-hook-loader.js     # document_start 主世界脚本注入器（替代 MV3 world: "MAIN"）
 ├── mcp/
 │   ├── index.mjs               # MCP stdio 服务入口（自动 Host/Proxy 模式）
 │   ├── bridge.mjs              # 本机 WS + HTTP(/health, /rpc) 桥接与安全校验层
@@ -65,28 +68,39 @@ ex-dev/
 
 ### 1. 环境要求与安装依赖
 - **Node.js**：`>= 20.0.0`（推荐 Node 22）
-- **浏览器**：Google Chrome `116+`（或其他支持 MV3 的 Chromium 内核浏览器）
+- **浏览器**：
+  - **MV3 版**（`extension/` 或 `dist/extension/`）：Google Chrome `116+`（或其他支持 MV3 的现代 Chromium 浏览器）
+  - **MV2 通用兼容版**（`dist/extension-mv2/`）：**奇安信可信浏览器（Chrome 90 / 102 内核）** 及其他 Chrome `80+` 政企/老内核 Chromium 浏览器
 
 ```bash
 npm install
+# 仅打包 Chrome 116+ MV3 版（默认）
 npm run pack:crx
+# 仅打包奇安信 / Chrome 80+ MV2 通用版
+npm run pack:mv2
+# 一次性同时生成 MV3 + MV2 双版本
+npm run pack:all
 ```
 
-执行 `npm run pack:crx` 后，会在 `dist/` 生成：
-- `dist/extension/`：已写入固定公钥 `key` 的纯净解压加载目录
-- `dist/ex-dev-extension-v<version>.crx`：标准 CRX3 安装包（RSA-2048 签名）
-- `dist/ex-dev-extension-v<version>.zip`：标准 ZIP 归档（已自动剔除 `manifest.json` 中的 `key`，符合应用商店规范）
+执行 `npm run pack:all` 后，会在 `dist/` 生成：
+- **Chrome 116+ MV3 产物**：`dist/extension/`、`dist/ex-dev-extension-v<version>.crx`、`dist/ex-dev-extension-v<version>.zip`
+- **奇安信 / Chrome 80+ MV2 产物**：`dist/extension-mv2/`、`dist/ex-dev-extension-mv2-v<version>.crx`、`dist/ex-dev-extension-mv2-v<version>.zip`（使用同一私钥签名，固定扩展 ID 同样为 `gnojeeekamejlghchhoghkenekifecpa`，免配置直连本地 Bridge）
 
-### 2. 在 Chrome 中安装扩展
+### 2. 在 Chrome / 奇安信浏览器中安装扩展
 
-- **方式 A：解压目录加载（Windows 正式版 Chrome 本机使用推荐）**
+- **方式 A：普通 Google Chrome 116+ 解压目录加载（推荐）**
   1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
   2. 点击 **加载已解压的扩展程序**，推荐直接选择稳定源码目录 `extension`（或 `dist/extension`，`pack:crx` 已采用原地增量同步不删根目录）。
   3. 加载后扩展 ID 自动固定为 `gnojeeekamejlghchhoghkenekifecpa`，无需任何手动配置；已打开的旧标签页无需刷新，首次调用会自动按需注入脚本。
-- **方式 B：CRX3 安装包（企业组策略 / 定制 Chromium）**
-  - 通过企业组策略 `ExtensionInstallForcelist` / `ExtensionSettings` 或支持离线 `.crx` 的浏览器直接安装 `dist/ex-dev-extension-v<version>.crx`。
+- **方式 B：奇安信可信浏览器（Chrome 90 / 102 等 MV2 浏览器）加载**
+  1. 先执行 `npm run pack:mv2`（或 `npm run pack:all`）生成 `dist/extension-mv2/` 与 `dist/ex-dev-extension-mv2-v<version>.crx`。
+  2. 打开奇安信浏览器访问 `se://extensions/`，开启右上角 **开发者模式** → **加载已解压的扩展程序**，选择 `dist/extension-mv2`（或拖入 `dist/ex-dev-extension-mv2-v<version>.crx`）。
+  3. 加载后扩展 ID 同样固定为 `gnojeeekamejlghchhoghkenekifecpa`，右上角显示绿色 **`ON`** 即连通本地 `127.0.0.1:19366` Bridge。
+  > **双浏览器共存提示**：本地 Bridge 默认只保持一条扩展 WebSocket 连接。如果日常 Chrome 与奇安信浏览器同时开启并都安装了本扩展，请将暂时不使用的浏览器弹窗右上角开关设为暂停，或在高级设置中指向独立端口启动第二个 Bridge。
+- **方式 C：CRX3 安装包（企业组策略 / 定制 Chromium）**
+  - 通过企业组策略 `ExtensionInstallForcelist` / `ExtensionSettings` 或支持离线 `.crx` 的浏览器直接安装 `dist/ex-dev-extension-v<version>.crx`（MV3）或 `dist/ex-dev-extension-mv2-v<version>.crx`（MV2）。
   > **说明**：Windows 正式版 Chrome 出于商店来源校验策略，会自动禁用手动拖入的非商店自签名 `.crx`（提示“Chrome 无法验证此扩展程序的来源”），个人本机使用请直接采用方式 A。
-- **方式 C：Chrome Web Store（Unlisted 私有链接分发）**
+- **方式 D：Chrome Web Store（Unlisted 私有链接分发）**
   - 上传 `dist/ex-dev-extension-v<version>.zip` 至 Chrome Web Store 并设置为不公开列出。
 
 ### 3. 接入 MCP 客户端 / Agent Harness
