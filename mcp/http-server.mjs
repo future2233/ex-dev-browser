@@ -163,6 +163,7 @@ export function createHttpMcpServer(options = {}) {
       }
     }
   });
+  server.requestTimeout = 0;
 
   async function start() {
     return await new Promise((resolve, reject) => {

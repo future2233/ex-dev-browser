@@ -56,8 +56,9 @@ Always locate targets by fresh `ref` from `browser_snapshot` / `browser_query`, 
   - `browser_scroll` (`intoView: true` on target, or container `direction` / `position: "top" | "bottom"`).
   - `browser_drag` (dispatches Pointer/Mouse interpolation + HTML5 `DragEvent`).
   - `browser_upload_file` (`filePaths`: attaches local files via `DataTransfer` directly to `<input type="file">`, no OS file picker).
-- **Deterministic Waiting (`browser_wait`)**:
-  - Prefer condition waits over blind sleeps: `selector` + `state` (`visible`/`attached`/`hidden`/`detached`), `text`, `urlContains`/`urlRegex`, or `domStableMs` (ideal after SPA tab switches or search queries).
+- **Deterministic Waiting (`browser_wait`) & Dynamic Timeouts (`timeoutMs`)**:
+  - Prefer condition waits over blind sleeps: `selector` + `state` (`visible`/`attached`/`hidden`/`detached`), `text`, `urlContains`/`urlRegex`, or `domStableMs` (ideal after SPA tab switches or search queries), configurable up to `timeoutMs: 300000` (5 min).
+  - Every observation and interaction tool (`browser_click`, `browser_fill`, `browser_snapshot`, `browser_get_page_data`, `browser_query`, `browser_screenshot`, etc.) defaults to `30000` ms (`15000` ms for navigation/screenshot) and accepts an optional `timeoutMs` (up to `300000` ms) so you can raise the RPC timeout dynamically on slow/heavy intranet queries without modifying code.
 
 ## 4. Zero-CDP Console, Network & Frame-Error Observability
 

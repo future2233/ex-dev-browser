@@ -2,6 +2,18 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 
+const DEFAULT_RPC_TIMEOUT_MS = 30000;
+const MAX_RPC_TIMEOUT_MS = 300000;
+
+const rpcTimeoutField = z.number().int().min(1000).max(MAX_RPC_TIMEOUT_MS).optional()
+  .describe('Optional RPC timeout in ms (default 30000, max 300000; increase on slow/laggy pages)');
+
+function callWithRpcTimeout(bridge, action, args = {}, fallbackMs = DEFAULT_RPC_TIMEOUT_MS, minFloorMs = 0) {
+  const { timeoutMs, ...params } = args || {};
+  const resolved = Math.max(minFloorMs, typeof timeoutMs === 'number' ? timeoutMs : fallbackMs);
+  return bridge.call(action, params, { timeoutMs: resolved });
+}
+
 const targetFields = {
   tabId: z.number().int().optional().describe('Target Chrome tab ID (omit to use currently active tab)'),
   frameId: z.number().int().optional().describe('Target frame ID (auto-inferred when using ref like f0:e5)'),
@@ -98,8 +110,10 @@ export function registerBrowserTools(server, bridge) {
   server.tool(
     'browser_list_tabs',
     'List all open Chrome tabs across windows with tabId, title, URL, active state, and status.',
-    {},
-    async () => runTool(async () => okText(await bridge.call('list_tabs', {})))
+    {
+      timeoutMs: rpcTimeoutField
+    },
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'list_tabs', args)))
   );
 
   server.tool(
@@ -112,7 +126,7 @@ export function registerBrowserTools(server, bridge) {
       windowId: z.number().int().optional().describe('Optional explicit Chrome windowId to open the tab in'),
       keepAwake: z.boolean().optional().describe('Set autoDiscardable=false so Chrome Memory Saver does not hibernate this background tab (default true)'),
       waitUntil: z.enum(['complete', 'none']).optional().describe('Wait until tab finishes loading (default complete)'),
-      timeoutMs: z.number().int().optional().describe('Navigation wait timeout in ms (default 15000)')
+      timeoutMs: z.number().int().min(1000).max(MAX_RPC_TIMEOUT_MS).optional().describe('Navigation wait timeout in ms (default 15000, max 300000)')
     },
     async (args) => runTool(async () => okText(await bridge.call('open_tab', args, {
       timeoutMs: (args.timeoutMs || 15000) + 5000
@@ -124,18 +138,20 @@ export function registerBrowserTools(server, bridge) {
     'Switch to and focus a specific Chrome tab by tabId.',
     {
       tabId: z.number().int().describe('Chrome tab ID to activate'),
-      focusWindow: z.boolean().optional().describe('Also bring its browser window to foreground (default true)')
+      focusWindow: z.boolean().optional().describe('Also bring its browser window to foreground (default true)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('activate_tab', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'activate_tab', args)))
   );
 
   server.tool(
     'browser_close_tab',
     'Close a Chrome tab by tabId (or the active tab if omitted).',
     {
-      tabId: z.number().int().optional().describe('Chrome tab ID to close')
+      tabId: z.number().int().optional().describe('Chrome tab ID to close'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('close_tab', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'close_tab', args)))
   );
 
   server.tool(
@@ -147,7 +163,7 @@ export function registerBrowserTools(server, bridge) {
       url: z.string().optional().describe('Target URL when type is url'),
       ignoreCache: z.boolean().optional().describe('Bypass cache when reloading'),
       waitUntil: z.enum(['complete', 'none']).optional().describe('Wait for page load completion (default complete)'),
-      timeoutMs: z.number().int().optional().describe('Load wait timeout in ms (default 15000)')
+      timeoutMs: z.number().int().min(1000).max(MAX_RPC_TIMEOUT_MS).optional().describe('Load wait timeout in ms (default 15000, max 300000)')
     },
     async (args) => runTool(async () => okText(await bridge.call('navigate', args, {
       timeoutMs: (args.timeoutMs || 15000) + 5000
@@ -166,9 +182,10 @@ export function registerBrowserTools(server, bridge) {
       visibleOnly: z.boolean().optional().describe('Only include visible elements (default true)'),
       pierceShadow: z.boolean().optional().describe('Traverse open Shadow DOM (default true)'),
       includeTextOutline: z.boolean().optional().describe('Also include a compact visible text outline'),
-      maxTextChars: z.number().int().optional().describe('Max chars for textOutline (default 4000)')
+      maxTextChars: z.number().int().optional().describe('Max chars for textOutline (default 4000)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('snapshot', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'snapshot', args)))
   );
 
   server.tool(
@@ -189,9 +206,10 @@ export function registerBrowserTools(server, bridge) {
       maxHtmlChars: z.number().int().min(500).max(300000).optional().describe('Max chars returned for raw HTML (default 30000)'),
       maxTableRows: z.number().int().min(1).max(5000).optional().describe('Max rows per table (default 200)'),
       maxLinks: z.number().int().min(1).max(1000).optional().describe('Max links to return (default 200)'),
-      maxImages: z.number().int().min(1).max(500).optional().describe('Max images to return (default 100)')
+      maxImages: z.number().int().min(1).max(500).optional().describe('Max images to return (default 100)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('get_page_data', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'get_page_data', args)))
   );
 
   server.tool(
@@ -210,9 +228,10 @@ export function registerBrowserTools(server, bridge) {
       visibleOnly: z.boolean().optional().describe('Only return visible elements (default false)'),
       pierceShadow: z.boolean().optional().describe('Search inside open Shadow DOM (default true)'),
       includeHtml: z.boolean().optional().describe('Include truncated outerHTML for each match'),
-      maxResults: z.number().int().min(1).max(500).optional().describe('Max matches per frame (default 50)')
+      maxResults: z.number().int().min(1).max(500).optional().describe('Max matches per frame (default 50)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('query', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'query', args)))
   );
 
   server.tool(
@@ -226,9 +245,16 @@ export function registerBrowserTools(server, bridge) {
       clickCount: z.union([z.literal(1), z.literal(2)]).optional().describe('1 for single click, 2 for double click'),
       modifiers: modifiersSchema,
       scrollIntoView: z.boolean().optional().describe('Scroll target into view before clicking (default true)'),
-      waitAfterMs: z.number().int().min(0).max(5000).optional().describe('Wait ms after click to detect dynamic popups/navigation (default 120)')
+      waitAfterMs: z.number().int().min(0).max(15000).optional().describe('Wait ms after click to detect dynamic popups/navigation (default 120, max 15000)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('click', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(
+      bridge,
+      'click',
+      args,
+      DEFAULT_RPC_TIMEOUT_MS,
+      (args.waitAfterMs || 0) + 5000
+    )))
   );
 
   server.tool(
@@ -241,9 +267,10 @@ export function registerBrowserTools(server, bridge) {
       clear: z.boolean().optional().describe('Clear existing text before entering value (default true for set/type)'),
       delayMs: z.number().int().min(0).max(200).optional().describe('Per-character delay in ms when mode=type'),
       pressEnter: z.boolean().optional().describe('Press Enter after entering value'),
-      blur: z.boolean().optional().describe('Blur element after entering value')
+      blur: z.boolean().optional().describe('Blur element after entering value'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('fill', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'fill', args)))
   );
 
   server.tool(
@@ -259,10 +286,10 @@ export function registerBrowserTools(server, bridge) {
       optionIndex: z.number().int().min(0).optional().describe('0-based option index for native <select>'),
       searchText: z.string().optional().describe('Optional filter text to type into searchable custom dropdowns after opening'),
       forceDynamic: z.boolean().optional().describe('Force click-and-pick dynamic popup flow even if a hidden <select> exists inside'),
-      timeoutMs: z.number().int().min(500).max(15000).optional().describe('Wait timeout per popup level in ms (default 4000)')
+      timeoutMs: z.number().int().min(500).max(120000).optional().describe('Wait timeout per popup level in ms (default 4000, max 120000)')
     },
     async (args) => runTool(async () => okText(await bridge.call('select', args, {
-      timeoutMs: Math.max(15000, ((args.timeoutMs || 4000) * Math.max(1, args.optionPath?.length || 1)) + 5000)
+      timeoutMs: Math.min(360000, Math.max(DEFAULT_RPC_TIMEOUT_MS, ((args.timeoutMs || 4000) * Math.max(1, args.optionPath?.length || 1)) + 5000))
     })))
   );
 
@@ -271,9 +298,10 @@ export function registerBrowserTools(server, bridge) {
     'Idempotently check or uncheck a checkbox, radio button, or ARIA switch.',
     {
       ...targetFields,
-      checked: z.boolean().optional().describe('Desired checked state (default true)')
+      checked: z.boolean().optional().describe('Desired checked state (default true)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('check', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'check', args)))
   );
 
   server.tool(
@@ -284,9 +312,16 @@ export function registerBrowserTools(server, bridge) {
       x: z.number().optional().describe('Viewport X coordinate'),
       y: z.number().optional().describe('Viewport Y coordinate'),
       scrollIntoView: z.boolean().optional().describe('Scroll into view before hovering (default true)'),
-      waitAfterMs: z.number().int().min(0).max(3000).optional().describe('Wait ms after hover to capture revealed overlays (default 150)')
+      waitAfterMs: z.number().int().min(0).max(15000).optional().describe('Wait ms after hover to capture revealed overlays (default 150, max 15000)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('hover', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(
+      bridge,
+      'hover',
+      args,
+      DEFAULT_RPC_TIMEOUT_MS,
+      (args.waitAfterMs || 0) + 5000
+    )))
   );
 
   server.tool(
@@ -296,9 +331,16 @@ export function registerBrowserTools(server, bridge) {
       ...targetFields,
       key: z.string().describe('Key name, e.g. "Enter", "Escape", "Tab", "ArrowDown", "Backspace", "a"'),
       modifiers: modifiersSchema,
-      waitAfterMs: z.number().int().min(0).max(3000).optional().describe('Wait ms after key press (default 80)')
+      waitAfterMs: z.number().int().min(0).max(15000).optional().describe('Wait ms after key press (default 80, max 15000)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('press_key', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(
+      bridge,
+      'press_key',
+      args,
+      DEFAULT_RPC_TIMEOUT_MS,
+      (args.waitAfterMs || 0) + 5000
+    )))
   );
 
   server.tool(
@@ -312,9 +354,10 @@ export function registerBrowserTools(server, bridge) {
       deltaX: z.number().optional().describe('Explicit horizontal pixel delta'),
       deltaY: z.number().optional().describe('Explicit vertical pixel delta'),
       position: z.enum(['top', 'bottom']).optional().describe('Jump directly to top or bottom'),
-      smooth: z.boolean().optional().describe('Use smooth scrolling (default false)')
+      smooth: z.boolean().optional().describe('Use smooth scrolling (default false)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('scroll', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'scroll', args)))
   );
 
   server.tool(
@@ -335,9 +378,10 @@ export function registerBrowserTools(server, bridge) {
       targetText: z.string().optional().describe('Drop target element text'),
       toX: z.number().optional().describe('Drop target viewport X coordinate'),
       toY: z.number().optional().describe('Drop target viewport Y coordinate'),
-      steps: z.number().int().min(2).max(20).optional().describe('Intermediate pointer move steps (default 6)')
+      steps: z.number().int().min(2).max(20).optional().describe('Intermediate pointer move steps (default 6)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('drag', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'drag', args)))
   );
 
   server.tool(
@@ -345,7 +389,8 @@ export function registerBrowserTools(server, bridge) {
     'Attach one or more local files to an <input type="file"> element via DataTransfer without OS file dialog interaction.',
     {
       ...targetFields,
-      filePaths: z.array(z.string().min(1)).min(1).describe('Absolute local file paths to attach to the file input')
+      filePaths: z.array(z.string().min(1)).min(1).describe('Absolute local file paths to attach to the file input'),
+      timeoutMs: rpcTimeoutField
     },
     async (args) => runTool(async () => {
       const files = [];
@@ -357,8 +402,10 @@ export function registerBrowserTools(server, bridge) {
           base64: buf.toString('base64')
         });
       }
-      const { filePaths: _ignored, ...rest } = args;
-      return okText(await bridge.call('upload_file', { ...rest, files }, { timeoutMs: 30000 }));
+      const { filePaths: _ignored, timeoutMs, ...rest } = args;
+      return okText(await bridge.call('upload_file', { ...rest, files }, {
+        timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : DEFAULT_RPC_TIMEOUT_MS
+      }));
     })
   );
 
@@ -374,12 +421,12 @@ export function registerBrowserTools(server, bridge) {
       exact: z.boolean().optional().describe('Exact text match'),
       urlContains: z.string().optional().describe('Wait until current URL contains this substring'),
       urlRegex: z.string().optional().describe('Wait until current URL matches this RegExp'),
-      domStableMs: z.number().int().min(100).max(10000).optional().describe('Wait until DOM mutations stay quiet for N ms (ideal for SPA loading)'),
-      ms: z.number().int().min(0).max(30000).optional().describe('Simple fixed delay in ms'),
-      timeoutMs: z.number().int().min(100).max(60000).optional().describe('Max wait timeout in ms (default 10000)')
+      domStableMs: z.number().int().min(100).max(30000).optional().describe('Wait until DOM mutations stay quiet for N ms (ideal for SPA loading)'),
+      ms: z.number().int().min(0).max(120000).optional().describe('Simple fixed delay in ms (max 120000)'),
+      timeoutMs: z.number().int().min(100).max(MAX_RPC_TIMEOUT_MS).optional().describe('Max wait timeout in ms (default 10000, max 300000)')
     },
     async (args) => runTool(async () => okText(await bridge.call('wait', args, {
-      timeoutMs: (args.timeoutMs || 10000) + 5000
+      timeoutMs: Math.max(args.timeoutMs || 10000, args.ms || 0) + 5000
     })))
   );
 
@@ -391,10 +438,14 @@ export function registerBrowserTools(server, bridge) {
       format: z.enum(['png', 'jpeg']).optional().describe('Image format (default png)'),
       quality: z.number().int().min(1).max(100).optional().describe('JPEG quality 1-100 (only for jpeg)'),
       activateIfNeeded: z.boolean().optional().describe('Activate target tab if it is not currently visible (default true)'),
-      savePath: z.string().optional().describe('Optional absolute path to save the screenshot file')
+      savePath: z.string().optional().describe('Optional absolute path to save the screenshot file'),
+      timeoutMs: z.number().int().min(1000).max(MAX_RPC_TIMEOUT_MS).optional().describe('Optional RPC timeout in ms (default 15000, max 300000)')
     },
     async (args) => runTool(async () => {
-      const result = await bridge.call('screenshot', args, { timeoutMs: 15000 });
+      const { timeoutMs, ...rpcArgs } = args;
+      const result = await bridge.call('screenshot', rpcArgs, {
+        timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : 15000
+      });
       let savedTo = null;
       if (args.savePath) {
         await fs.mkdir(path.dirname(args.savePath), { recursive: true });
@@ -432,9 +483,10 @@ export function registerBrowserTools(server, bridge) {
       area: z.enum(['state', 'local', 'session', 'cookies']).optional().describe('Target area (default state)'),
       operation: z.enum(['get', 'set', 'remove', 'clear']).optional().describe('Operation for local/session/cookies (default get)'),
       key: z.string().optional().describe('Storage or cookie key'),
-      value: z.string().optional().describe('Value when operation=set')
+      value: z.string().optional().describe('Value when operation=set'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('storage', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'storage', args)))
   );
 
   server.tool(
@@ -449,9 +501,10 @@ export function registerBrowserTools(server, bridge) {
         .describe('Filter by console levels (omit for all; "error" also includes CSP and frame navigation errors, or filter specifically with "csp" / "browser-error")'),
       search: z.string().optional().describe('Case-insensitive substring filter on message text'),
       limit: z.number().int().min(1).max(300).optional().describe('Max most-recent entries to return (default 100)'),
-      clear: z.boolean().optional().describe('Clear buffered console logs after reading (default false)')
+      clear: z.boolean().optional().describe('Clear buffered console logs after reading (default false)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('console', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'console', args)))
   );
 
   server.tool(
@@ -471,8 +524,9 @@ export function registerBrowserTools(server, bridge) {
       includeBodies: z.boolean().optional().describe('Include requestBody & responseBody for fetch/XHR entries (default true)'),
       maxBodyChars: z.number().int().min(200).max(32768).optional().describe('Max characters per request/response body (default 8000)'),
       limit: z.number().int().min(1).max(200).optional().describe('Max most-recent entries per source (default 50)'),
-      clear: z.boolean().optional().describe('Clear buffered network entries after reading (default false)')
+      clear: z.boolean().optional().describe('Clear buffered network entries after reading (default false)'),
+      timeoutMs: rpcTimeoutField
     },
-    async (args) => runTool(async () => okText(await bridge.call('network', args)))
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'network', args)))
   );
 }

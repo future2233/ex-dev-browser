@@ -224,13 +224,13 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
     const saveBtn = snapJson.elements.find((e) => e.selectorHint === '#save-btn');
     assert.ok(titleInput && saveBtn);
 
-    // 3. browser_fill + browser_select + browser_click via MCP
-    await client.callTool({ name: 'browser_fill', arguments: { ref: titleInput.ref, value: '构建底座扩展' } });
-    await client.callTool({ name: 'browser_select', arguments: { selector: '#priority', optionText: '高' } });
-    await client.callTool({ name: 'browser_click', arguments: { ref: saveBtn.ref, waitAfterMs: 0 } });
+    // 3. browser_fill + browser_select + browser_click via MCP (including custom timeoutMs support)
+    await client.callTool({ name: 'browser_fill', arguments: { ref: titleInput.ref, value: '构建底座扩展', timeoutMs: 45000 } });
+    await client.callTool({ name: 'browser_select', arguments: { selector: '#priority', optionText: '高', timeoutMs: 20000 } });
+    await client.callTool({ name: 'browser_click', arguments: { ref: saveBtn.ref, waitAfterMs: 0, timeoutMs: 60000 } });
 
-    // 4. browser_get_page_data verifies real side effect in DOM
-    const dataRes = await client.callTool({ name: 'browser_get_page_data', arguments: { sections: ['text', 'forms'] } });
+    // 4. browser_get_page_data verifies real side effect in DOM (and accepts timeoutMs)
+    const dataRes = await client.callTool({ name: 'browser_get_page_data', arguments: { sections: ['text', 'forms'], timeoutMs: 45000 } });
     const dataJson = JSON.parse(dataRes.content[0].text);
     assert.ok(dataJson.text.content.includes('SAVED:构建底座扩展:high'));
 
@@ -248,14 +248,68 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
     assert.ok(netJson.entries[0].responseBody.includes('"saved":true'));
 
     // 6. browser_screenshot returns image block AND saves file
-    const shotRes = await client.callTool({ name: 'browser_screenshot', arguments: { savePath: tmpShot } });
+    const shotRes = await client.callTool({ name: 'browser_screenshot', arguments: { savePath: tmpShot, timeoutMs: 20000 } });
     assert.equal(shotRes.content[0].type, 'image');
     assert.equal(shotRes.content[0].mimeType, 'image/png');
     assert.equal(fs.existsSync(tmpShot), true);
+
+    // 7. Verify MCP tools expose timeoutMs and actually enforce custom RPC timeoutMs (e.g. 1000ms)
+    const clickTool = toolsList.tools.find((t) => t.name === 'browser_click');
+    const fillTool = toolsList.tools.find((t) => t.name === 'browser_fill');
+    const snapTool = toolsList.tools.find((t) => t.name === 'browser_snapshot');
+    assert.ok(clickTool.inputSchema.properties.timeoutMs, 'browser_click must expose timeoutMs');
+    assert.ok(fillTool.inputSchema.properties.timeoutMs, 'browser_fill must expose timeoutMs');
+    assert.ok(snapTool.inputSchema.properties.timeoutMs, 'browser_snapshot must expose timeoutMs');
   } finally {
     if (extWs) extWs.close();
     if (fs.existsSync(tmpShot)) fs.unlinkSync(tmpShot);
     await client.close();
+  }
+});
+
+test('Dynamic timeoutMs on browser_click / browser_fill overrides default 30s RPC timeout end-to-end', async () => {
+  const port = pickEphemeralPort();
+  const bridge = createBridgeServer({ host: '127.0.0.1', port });
+  await bridge.start();
+  let extWs = null;
+  const receivedParams = [];
+
+  try {
+    extWs = await connectMockExtension(port, {
+      origin: `chrome-extension://${PINNED_ID}`,
+      handler: async (action, params) => {
+        receivedParams.push({ action, params });
+        if (action === 'click') {
+          await new Promise((r) => setTimeout(r, 1500));
+          return { clicked: true };
+        }
+        return { ok: true };
+      }
+    });
+
+    // Direct bridge call via HTTP /rpc with params.timeoutMs=1000 times out before 1500ms handler completes
+    const fastFailResp = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'click', params: { selector: '#slow', timeoutMs: 1000 } })
+    });
+    const fastFailJson = await fastFailResp.json();
+    assert.equal(fastFailJson.ok, false);
+    assert.equal(fastFailJson.code, 'RPC_TIMEOUT');
+    assert.ok(fastFailJson.error.includes('1000ms'));
+
+    // With higher timeoutMs=3000, the same 1500ms slow click succeeds cleanly
+    const slowOkResp = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'click', params: { selector: '#slow' }, timeoutMs: 3000 })
+    });
+    const slowOkJson = await slowOkResp.json();
+    assert.equal(slowOkJson.ok, true);
+    assert.equal(slowOkJson.result.clicked, true);
+  } finally {
+    if (extWs) extWs.close();
+    await bridge.close();
   }
 });
 

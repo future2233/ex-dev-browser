@@ -2,6 +2,8 @@
 
 ## 1. All 23 MCP Tools (`ex-dev-browser`)
 
+> **Dynamic `timeoutMs`**: All tools (except `browser_status`) accept an optional `timeoutMs` (`1000`–`300000` ms; default `30000` ms for standard RPCs, `15000` ms for navigation/screenshot, `10000` ms for `browser_wait`, `4000` ms per level up to `120000` ms for `browser_select`) so agents can dynamically widen timeouts on slow/laggy pages. Default RPC timeout can also be overridden globally via `EX_DEV_RPC_TIMEOUT_MS`.
+
 | Category | MCP Tool Name | HTTP `/rpc` `action` | Key Parameters |
 | :--- | :--- | :--- | :--- |
 | **Session & Tabs** | `browser_status` | `status` | *(none)* — returns bridge mode, `extensionConnected`, `manifestVersion` (`2`/`3`), `activeTab`, `likelyOccluded` |

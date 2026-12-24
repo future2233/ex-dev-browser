@@ -1206,7 +1206,7 @@
         point: resolved.point
       });
 
-      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(5000, Math.max(0, params.waitAfterMs)) : 120;
+      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(15000, Math.max(0, params.waitAfterMs)) : 120;
       if (waitAfterMs > 0) await sleep(waitAfterMs);
 
       const currentUrl = win.location?.href || '';
@@ -1509,7 +1509,7 @@
         return { ok: false, code: 'INVALID_PARAMS', error: 'select requires optionText, optionPath, value, label, or optionIndex' };
       }
 
-      const timeoutMs = Math.min(15000, Math.max(500, Number(params.timeoutMs) || 4000));
+      const timeoutMs = Math.min(120000, Math.max(500, Number(params.timeoutMs) || 4000));
       const beforeOverlayRefs = new Set(detectOverlays().map((o) => o.ref));
 
       performClickOnElement(el, { scrollIntoView: true });
@@ -1645,7 +1645,7 @@
       dispatchPointerAndMouse(el, 'pointermove', { x: pt.x, y: pt.y, buttons: 0 });
       dispatchPointerAndMouse(el, 'mousemove', { x: pt.x, y: pt.y, buttons: 0 });
 
-      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(3000, Math.max(0, params.waitAfterMs)) : 150;
+      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(15000, Math.max(0, params.waitAfterMs)) : 150;
       if (waitAfterMs > 0) await sleep(waitAfterMs);
 
       const newOverlays = detectOverlays().filter((o) => !beforeOverlaySet.has(o.ref));
@@ -1689,7 +1689,7 @@
         }
       }
 
-      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(3000, Math.max(0, params.waitAfterMs)) : 80;
+      const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(15000, Math.max(0, params.waitAfterMs)) : 80;
       if (waitAfterMs > 0) await sleep(waitAfterMs);
 
       return {
@@ -1916,11 +1916,11 @@
     }
 
     async function wait(params = {}) {
-      const timeoutMs = Math.min(60000, Math.max(100, Number(params.timeoutMs) || 10000));
+      const timeoutMs = Math.min(300000, Math.max(100, Number(params.timeoutMs) || 10000));
       const start = Date.now();
 
       if (typeof params.ms === 'number' && !params.selector && !params.text && !params.urlContains && !params.urlRegex && !params.domStableMs) {
-        const delay = Math.min(30000, Math.max(0, params.ms));
+        const delay = Math.min(120000, Math.max(0, params.ms));
         await sleep(delay);
         return { ok: true, data: { waitedMs: delay, condition: 'ms' } };
       }

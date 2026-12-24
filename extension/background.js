@@ -1799,13 +1799,13 @@ async function handleConsoleOrNetwork(tab, action, params) {
 }
 
 async function handleWaitAction(tab, params = {}) {
-  const timeoutMs = Math.min(60000, Math.max(100, Number(params.timeoutMs) || 10000));
+  const timeoutMs = Math.min(300000, Math.max(100, Number(params.timeoutMs) || 10000));
   const start = Date.now();
   const hasCondition = Boolean(params.selector || params.text || params.urlContains || params.urlRegex || params.domStableMs);
 
   // Pure delay runs directly in Service Worker (never throttled by background/occluded tabs)
   if (typeof params.ms === 'number' && !hasCondition) {
-    const delay = Math.min(30000, Math.max(0, params.ms));
+    const delay = Math.min(120000, Math.max(0, params.ms));
     await swSleep(delay);
     return {
       tabId: tab.id,
@@ -1824,7 +1824,7 @@ async function handleWaitAction(tab, params = {}) {
 
   // DOM stability wait: MutationObserver runs in page, unthrottled polling runs in Service Worker
   if (params.domStableMs) {
-    const quietMs = Math.min(10000, Math.max(100, Number(params.domStableMs)));
+    const quietMs = Math.min(30000, Math.max(100, Number(params.domStableMs)));
     const startResp = await sendToFrame(tab.id, frameId, '__dom_stability_start', {});
     if (!startResp || !startResp.ok) {
       throw new Error(startResp?.error || 'Failed to start DOM stability watcher');
@@ -1910,7 +1910,7 @@ async function handleWaitAction(tab, params = {}) {
 
 async function handleActionWithSwWait(tab, action, params = {}) {
   const defaultWait = action === 'click' ? 120 : (action === 'hover' ? 150 : 80);
-  const maxWait = action === 'click' ? 5000 : 3000;
+  const maxWait = 15000;
   const waitAfterMs = typeof params.waitAfterMs === 'number'
     ? Math.min(maxWait, Math.max(0, params.waitAfterMs))
     : defaultWait;

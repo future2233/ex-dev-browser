@@ -10,6 +10,7 @@ const PINNED_EXT_PATH = path.join(__dirname, 'pinned-extension.json');
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 19366;
+export const DEFAULT_RPC_TIMEOUT_MS = Math.max(1000, Number(process.env.EX_DEV_RPC_TIMEOUT_MS) || 30000);
 export const BRIDGE_SERVICE_NAME = 'ex-dev-bridge';
 export const BRIDGE_VERSION = '1.0.0';
 
@@ -126,7 +127,7 @@ export function createBridgeServer(options = {}) {
   }
 
   async function callExtension(action, params = {}, callOpts = {}) {
-    const timeoutMs = Math.max(1000, Number(callOpts.timeoutMs) || 30000);
+    const timeoutMs = Math.max(1000, Number(callOpts.timeoutMs) || DEFAULT_RPC_TIMEOUT_MS);
     const waitForExtMs = typeof callOpts.waitForExtensionMs === 'number' ? callOpts.waitForExtensionMs : 2500;
 
     if (!extensionWs || extensionWs.readyState !== 1) {
@@ -212,8 +213,14 @@ export function createBridgeServer(options = {}) {
           res.end(JSON.stringify({ ok: false, error: 'Missing string field: action' }));
           return;
         }
-        const result = await callExtension(body.action, body.params || {}, {
-          timeoutMs: body.timeoutMs,
+        const paramsObj = body.params || {};
+        const inferredParamTimeout = typeof paramsObj.timeoutMs === 'number'
+          ? (['wait', 'open_tab', 'navigate', 'select'].includes(body.action)
+            ? paramsObj.timeoutMs + 5000
+            : paramsObj.timeoutMs)
+          : undefined;
+        const result = await callExtension(body.action, paramsObj, {
+          timeoutMs: body.timeoutMs ?? inferredParamTimeout,
           waitForExtensionMs: body.waitForExtensionMs
         });
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -233,6 +240,7 @@ export function createBridgeServer(options = {}) {
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: 'Not found' }));
   });
+  server.requestTimeout = 0;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 50 * 1024 * 1024 });
 
@@ -393,7 +401,7 @@ export function createBridgeClient(options = {}) {
   }
 
   async function call(action, params = {}, callOpts = {}) {
-    const timeoutMs = Math.max(1000, Number(callOpts.timeoutMs) || 30000);
+    const timeoutMs = Math.max(1000, Number(callOpts.timeoutMs) || DEFAULT_RPC_TIMEOUT_MS);
     const headers = { 'content-type': 'application/json' };
     if (token) headers['x-ex-dev-token'] = token;
 
