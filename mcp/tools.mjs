@@ -156,7 +156,7 @@ export function registerBrowserTools(server, bridge) {
 
   server.tool(
     'browser_snapshot',
-    'Capture a dynamic interactive snapshot of the current page across main frame, iframes, and open Shadow DOM. Returns element refs (e.g. f0:e12), active overlays/modals/dropdowns, labels, values, roles, and bounding rects.',
+    'Capture a dynamic interactive snapshot of the current page across main frame, iframes, and open Shadow DOM. Returns element refs (e.g. f0:e12), active overlays/modals/dropdowns, DOM iframe summaries, and failedFrames diagnostics (e.g. chrome-error:// frames blocked by CSP frame-ancestors, X-Frame-Options, or net::ERR_* errors).',
     {
       tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
       frameId: z.number().int().optional().describe('Restrict snapshot to a specific frameId'),
@@ -179,9 +179,9 @@ export function registerBrowserTools(server, bridge) {
       frameId: z.number().int().optional().describe('Restrict extraction to a specific frameId'),
       allFrames: z.boolean().optional().describe('Include accessible iframes (default true)'),
       selector: z.string().optional().describe('Optional CSS selector to scope extraction to a region'),
-      sections: z.array(z.enum(['meta', 'text', 'markdown', 'forms', 'tables', 'links', 'images', 'overlays', 'html']))
+      sections: z.array(z.enum(['meta', 'text', 'markdown', 'forms', 'tables', 'links', 'images', 'overlays', 'iframes', 'html']))
         .optional()
-        .describe('Data sections to include (default: meta, text, forms, tables, links, overlays)'),
+        .describe('Data sections to include (default: meta, text, forms, tables, links, overlays; iframes auto-included when present)'),
       offset: z.number().int().min(0).optional().describe('Character offset for paginating long text/markdown (default 0)'),
       maxChars: z.number().int().min(500).max(200000).optional().describe('Max chars returned for text/markdown per call (default 20000)'),
       includeHtml: z.boolean().optional().describe('Include raw outerHTML (paginated by htmlOffset/maxHtmlChars)'),
@@ -439,14 +439,14 @@ export function registerBrowserTools(server, bridge) {
 
   server.tool(
     'browser_console',
-    'Read passively buffered console logs (log/info/warn/error/debug) and uncaught JS errors / unhandled promise rejections across main frame and iframes, without attaching chrome.debugger.',
+    'Read passively buffered console logs (log/info/warn/error/debug), uncaught JS errors / unhandled promise rejections, in-document CSP securitypolicyviolation events, and browser-level webNavigation frame failure diagnostics (CSP frame-ancestors / X-Frame-Options / net::ERR_*) across frames, without attaching chrome.debugger.',
     {
       tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
       frameId: z.number().int().optional().describe('Restrict to a specific frameId'),
       allFrames: z.boolean().optional().describe('Include accessible iframes (default true)'),
-      levels: z.array(z.enum(['log', 'info', 'warn', 'error', 'debug', 'pageerror']))
+      levels: z.array(z.enum(['log', 'info', 'warn', 'error', 'debug', 'pageerror', 'csp', 'browser-error']))
         .optional()
-        .describe('Filter by console levels (omit for all)'),
+        .describe('Filter by console levels (omit for all; "error" also includes CSP and frame navigation errors, or filter specifically with "csp" / "browser-error")'),
       search: z.string().optional().describe('Case-insensitive substring filter on message text'),
       limit: z.number().int().min(1).max(300).optional().describe('Max most-recent entries to return (default 100)'),
       clear: z.boolean().optional().describe('Clear buffered console logs after reading (default false)')
@@ -456,7 +456,7 @@ export function registerBrowserTools(server, bridge) {
 
   server.tool(
     'browser_network',
-    'Inspect passively captured network requests without chrome.debugger: apiRequests (fetch/XHR with request & JSON/text response bodies) and browserRequests (all resource types via chrome.webRequest including HTTP status, headers, and net::ERR_* failures).',
+    'Inspect passively captured network requests without chrome.debugger: apiRequests (fetch/XHR with request & JSON/text response bodies) and browserRequests (all resource types via chrome.webRequest including onHeadersReceived HTTP status/CSP/X-Frame-Options headers even when subsequently aborted by net::ERR_*, plus failedFrames diagnostics).',
     {
       tabId: z.number().int().optional().describe('Target tab ID (default active tab)'),
       frameId: z.number().int().optional().describe('Restrict apiRequests to a specific frameId'),

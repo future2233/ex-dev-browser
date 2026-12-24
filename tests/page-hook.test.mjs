@@ -197,3 +197,44 @@ test('page-hook captures fetch JSON bodies, failed requests, skips SSE streams, 
   assert.equal(xhrRes.data.entries[0].requestBody, '{"ping":1}');
   assert.equal(xhrRes.data.entries[0].responseBody, '{"xhrOk":true}');
 });
+
+test('page-hook captures in-document securitypolicyviolation CSP events and supports levels=["csp"]', async () => {
+  const { window, document, engine } = mountHookedPage();
+
+  const ev = new window.Event('securitypolicyviolation', { bubbles: true });
+  Object.defineProperties(ev, {
+    violatedDirective: { value: 'script-src' },
+    effectiveDirective: { value: 'script-src-elem' },
+    blockedURI: { value: 'https://evil.example/inject.js' },
+    originalPolicy: { value: "default-src 'self'; script-src 'self'" },
+    disposition: { value: 'enforce' },
+    statusCode: { value: 200 },
+    sourceFile: { value: 'https://app.test/dashboard' },
+    lineNumber: { value: 18 },
+    columnNumber: { value: 4 }
+  });
+  document.dispatchEvent(ev);
+
+  // Duplicate firing within 300ms is deduplicated
+  const dup = new window.Event('securitypolicyviolation', { bubbles: true });
+  Object.defineProperties(dup, {
+    violatedDirective: { value: 'script-src' },
+    effectiveDirective: { value: 'script-src-elem' },
+    blockedURI: { value: 'https://evil.example/inject.js' },
+    disposition: { value: 'enforce' },
+    sourceFile: { value: 'https://app.test/dashboard' },
+    lineNumber: { value: 18 }
+  });
+  document.dispatchEvent(dup);
+
+  const cspOnly = await engine.handleAction('console', { levels: ['csp'] });
+  assert.equal(cspOnly.ok, true);
+  assert.equal(cspOnly.data.entries.length, 1);
+  assert.equal(cspOnly.data.entries[0].level, 'error');
+  assert.equal(cspOnly.data.entries[0].source, 'securitypolicyviolation');
+  assert.equal(cspOnly.data.entries[0].csp.effectiveDirective, 'script-src-elem');
+  assert.equal(cspOnly.data.entries[0].csp.blockedURI, 'https://evil.example/inject.js');
+
+  const viaErrorLevel = await engine.handleAction('console', { levels: ['error'] });
+  assert.equal(viaErrorLevel.data.entries.length, 1);
+});

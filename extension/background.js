@@ -8,6 +8,7 @@ const ALARM_NAME = 'ex-dev-watchdog';
 const STORAGE_KEY = 'exDevConfig';
 const MAX_LOGS = 40;
 const MAX_WEB_REQUESTS_PER_TAB = 200;
+const MAX_BROWSER_DIAGNOSTICS_PER_TAB = 100;
 
 function callChrome(target, methodName, ...args) {
   const fn = target && target[methodName];
@@ -67,9 +68,29 @@ let reconnectAttempts = 0;
 let actionLogs = [];
 let workerWindowId = null;
 
-// Passive chrome.webRequest per-tab ring buffer (no debugger permission required)
+// Passive chrome.webRequest & chrome.webNavigation per-tab buffers (no debugger permission required)
 const webRequestsByTab = new Map();
 const webRequestById = new Map();
+const frameNavStateByTab = new Map();
+const browserDiagnosticsByTab = new Map();
+let browserDiagSeq = 0;
+
+const SECURITY_HEADER_NAMES = [
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'x-frame-options',
+  'cross-origin-resource-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-opener-policy',
+  'access-control-allow-origin',
+  'location'
+];
+
+const LONG_HEADER_NAMES = new Set([
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'location'
+]);
 
 function getTabWebRequests(tabId) {
   let list = webRequestsByTab.get(tabId);
@@ -80,16 +101,573 @@ function getTabWebRequests(tabId) {
   return list;
 }
 
+function getTabFrameNavMap(tabId) {
+  let map = frameNavStateByTab.get(tabId);
+  if (!map) {
+    map = new Map();
+    frameNavStateByTab.set(tabId, map);
+  }
+  return map;
+}
+
+function getTabBrowserDiagnostics(tabId) {
+  let list = browserDiagnosticsByTab.get(tabId);
+  if (!list) {
+    list = [];
+    browserDiagnosticsByTab.set(tabId, list);
+  }
+  return list;
+}
+
+function extractResponseHeaders(rawHeaders) {
+  const hdrs = {};
+  if (!Array.isArray(rawHeaders)) return hdrs;
+  for (const h of rawHeaders) {
+    if (!h || !h.name) continue;
+    const key = String(h.name).toLowerCase();
+    const maxLen = LONG_HEADER_NAMES.has(key) ? 1600 : 400;
+    const val = String(h.value || '').trim();
+    if (!val) continue;
+    if (Object.prototype.hasOwnProperty.call(hdrs, key)) {
+      const merged = `${hdrs[key]}, ${val}`;
+      hdrs[key] = merged.slice(0, maxLen);
+    } else {
+      hdrs[key] = val.slice(0, maxLen);
+    }
+  }
+  return hdrs;
+}
+
+function pickSecurityHeaders(headers) {
+  const out = {};
+  if (!headers || typeof headers !== 'object') return out;
+  for (const key of SECURITY_HEADER_NAMES) {
+    if (Object.prototype.hasOwnProperty.call(headers, key) && headers[key]) {
+      out[key] = headers[key];
+    }
+  }
+  return out;
+}
+
+function isErrorPageUrl(url) {
+  return typeof url === 'string' && /^chrome-error:/i.test(url);
+}
+
+function parseUrlOriginInfo(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const u = new URL(rawUrl);
+    const protocol = u.protocol.toLowerCase();
+    const defaultPort = protocol === 'https:' || protocol === 'wss:'
+      ? '443'
+      : (protocol === 'http:' || protocol === 'ws:' ? '80' : '');
+    const effectivePort = u.port || defaultPort;
+    return {
+      url: u.href,
+      origin: u.origin && u.origin !== 'null' ? u.origin.toLowerCase() : `${protocol}//${u.hostname.toLowerCase()}${u.port ? `:${u.port}` : ''}`,
+      protocol,
+      hostname: u.hostname.toLowerCase(),
+      port: u.port || '',
+      effectivePort,
+      pathname: u.pathname || '/'
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseCspDirectiveTokens(cspHeaderValue, directiveName) {
+  if (!cspHeaderValue || typeof cspHeaderValue !== 'string') return [];
+  const targetDir = directiveName.toLowerCase();
+  const policies = cspHeaderValue.split(',');
+  const results = [];
+  for (const rawPolicy of policies) {
+    const directives = rawPolicy.split(';');
+    for (const rawDir of directives) {
+      const trimmed = rawDir.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts[0].toLowerCase() === targetDir) {
+        results.push({
+          rawDirective: trimmed,
+          tokens: parts.slice(1)
+        });
+        break; // First occurrence per policy wins per CSP3 spec
+      }
+    }
+  }
+  return results;
+}
+
+function matchesCspSource(candidateInfo, rawToken, targetInfo) {
+  if (!candidateInfo || !rawToken) return false;
+  const token = rawToken.trim();
+  const lower = token.toLowerCase();
+  if (!lower || lower === "'none'") return false;
+  if (lower === "'self'") {
+    return Boolean(targetInfo && candidateInfo.origin === targetInfo.origin);
+  }
+  if (lower === '*') {
+    return ['http:', 'https:', 'ws:', 'wss:'].includes(candidateInfo.protocol);
+  }
+  // Scheme source e.g. "https:" or "http:"
+  if (/^[a-z][a-z0-9+.-]*:$/.test(lower)) {
+    return candidateInfo.protocol === lower;
+  }
+  // Ignore quoted non-origin keywords like 'unsafe-inline', 'strict-dynamic', etc.
+  if (lower.startsWith("'") && lower.endsWith("'")) {
+    return false;
+  }
+
+  // Host source: [scheme://][host|[ipv6]][:port|*][/path]
+  const m = /^(?:([a-z][a-z0-9+.-]*):\/\/)?(\[[^\]]+\]|[^/:]+)(?::(\d+|\*))?(\/.*)?$/i.exec(token);
+  if (!m) return false;
+  const srcScheme = m[1] ? `${m[1].toLowerCase()}:` : null;
+  const srcHost = m[2].toLowerCase();
+  const srcPort = m[3] || null;
+  const srcPath = m[4] || null;
+
+  if (srcScheme) {
+    if (candidateInfo.protocol !== srcScheme) return false;
+  } else if (targetInfo) {
+    const allowedUpgrade = targetInfo.protocol === 'http:' && candidateInfo.protocol === 'https:';
+    if (candidateInfo.protocol !== targetInfo.protocol && !allowedUpgrade) return false;
+  }
+
+  if (srcHost === '*') {
+    // Matches any host
+  } else if (srcHost.startsWith('*.')) {
+    const suffix = srcHost.slice(1); // ".example.com"
+    if (!candidateInfo.hostname.endsWith(suffix) || candidateInfo.hostname.length <= suffix.length) {
+      return false;
+    }
+  } else if (candidateInfo.hostname !== srcHost) {
+    return false;
+  }
+
+  if (srcPort === '*') {
+    // Matches any port
+  } else if (srcPort) {
+    if (candidateInfo.effectivePort !== srcPort) return false;
+  } else {
+    const expectedDefault = srcScheme
+      ? (srcScheme === 'https:' || srcScheme === 'wss:' ? '443' : (srcScheme === 'http:' || srcScheme === 'ws:' ? '80' : ''))
+      : (targetInfo ? targetInfo.effectivePort : (candidateInfo.protocol === 'https:' ? '443' : '80'));
+    if (expectedDefault && candidateInfo.effectivePort !== expectedDefault) return false;
+  }
+
+  if (srcPath && srcPath !== '/') {
+    if (srcPath.endsWith('/')) {
+      if (!candidateInfo.pathname.startsWith(srcPath)) return false;
+    } else if (candidateInfo.pathname !== srcPath) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function buildAncestorChain(tabId, startParentFrameId, liveFramesById = null) {
+  const navMap = frameNavStateByTab.get(tabId);
+  const chain = [];
+  const visited = new Set();
+  let curId = typeof startParentFrameId === 'number' ? startParentFrameId : -1;
+
+  while (curId >= 0 && !visited.has(curId) && chain.length < 20) {
+    visited.add(curId);
+    const live = liveFramesById ? liveFramesById.get(curId) : null;
+    const nav = navMap ? navMap.get(curId) : null;
+    const url = (live && live.url && !isErrorPageUrl(live.url))
+      ? live.url
+      : (nav?.intendedUrl || nav?.committedUrl || live?.url || '');
+    const parsed = parseUrlOriginInfo(url);
+    chain.unshift({
+      frameId: curId,
+      url,
+      origin: parsed ? parsed.origin : ''
+    });
+    const nextParent = typeof live?.parentFrameId === 'number'
+      ? live.parentFrameId
+      : (typeof nav?.parentFrameId === 'number' ? nav.parentFrameId : (curId === 0 ? -1 : 0));
+    if (nextParent === curId) break;
+    curId = nextParent;
+  }
+  return chain;
+}
+
+function findLatestFrameRequest(tabId, frameId, intendedUrl = '') {
+  const list = webRequestsByTab.get(tabId);
+  if (!list || list.length === 0) return null;
+  const expectedType = frameId === 0 ? 'main_frame' : 'sub_frame';
+  let fallback = null;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const r = list[i];
+    if (r.frameId !== frameId) continue;
+    if (r.type !== expectedType && r.type !== 'main_frame' && r.type !== 'sub_frame') continue;
+    if (intendedUrl && (r.url === intendedUrl || r.redirectedFrom === intendedUrl)) {
+      return r;
+    }
+    if (!fallback) fallback = r;
+  }
+  return fallback;
+}
+
+function diagnoseFrameFailure({
+  frameId,
+  parentFrameId,
+  committedUrl,
+  intendedUrl,
+  navError,
+  ancestorChain,
+  matchedReq,
+  parentReq
+}) {
+  const effectiveUrl = intendedUrl || matchedReq?.url || '';
+  const targetInfo = parseUrlOriginInfo(effectiveUrl);
+  const effectiveNavError = navError || matchedReq?.error || null;
+  const httpStatus = typeof matchedReq?.statusCode === 'number' ? matchedReq.statusCode : null;
+  const secHeaders = pickSecurityHeaders(matchedReq?.responseHeaders);
+  const parentSecHeaders = pickSecurityHeaders(parentReq?.responseHeaders);
+  const ancestors = Array.isArray(ancestorChain) ? ancestorChain : [];
+  const validAncestors = ancestors
+    .map((a) => ({ ...a, info: parseUrlOriginInfo(a.url) }))
+    .filter((a) => a.info);
+
+  // 1. Check child enforced Content-Security-Policy frame-ancestors (takes precedence over X-Frame-Options per CSP3)
+  const cspHeader = secHeaders['content-security-policy'] || '';
+  const frameAncestorDirectives = parseCspDirectiveTokens(cspHeader, 'frame-ancestors');
+  if (frameAncestorDirectives.length > 0 && validAncestors.length > 0) {
+    for (const dir of frameAncestorDirectives) {
+      const violating = [];
+      for (const anc of validAncestors) {
+        const allowed = dir.tokens.some((tok) => matchesCspSource(anc.info, tok, targetInfo));
+        if (!allowed) {
+          violating.push({ frameId: anc.frameId, url: anc.url, origin: anc.info.origin });
+        }
+      }
+      if (violating.length > 0) {
+        const immediateParent = validAncestors[validAncestors.length - 1];
+        const immediateParentAllowed = !violating.some((v) => v.frameId === immediateParent.frameId);
+        const nestedNote = validAncestors.length > 1 && immediateParentAllowed
+          ? ' Immediate parent is allowed, but an upper ancestor in the nested iframe chain violates frame-ancestors.'
+          : (validAncestors.length > 1 ? ' Note: frame-ancestors validates EVERY ancestor in nested iframes.' : '');
+        const violatingList = violating.map((v) => `f${v.frameId} (${v.origin})`).join(', ');
+        return {
+          category: 'csp_frame_ancestors',
+          confidence: 'high',
+          httpStatus,
+          navigationError: effectiveNavError,
+          policy: dir.rawDirective,
+          violatingAncestors: violating,
+          summary: `Blocked by CSP "${dir.rawDirective}"${httpStatus !== null ? ` (server returned HTTP ${httpStatus}, browser refused iframe rendering)` : ''}. Violating ancestor(s): ${violatingList}.${nestedNote}`
+        };
+      }
+    }
+  }
+
+  // 2. Check X-Frame-Options (only enforced when no CSP frame-ancestors directive is present)
+  const xfoRaw = secHeaders['x-frame-options'] || '';
+  if (xfoRaw && frameAncestorDirectives.length === 0 && validAncestors.length > 0) {
+    const xfoTokens = xfoRaw.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+    if (xfoTokens.includes('DENY')) {
+      const violating = validAncestors.map((a) => ({ frameId: a.frameId, url: a.url, origin: a.info.origin }));
+      return {
+        category: 'x_frame_options',
+        confidence: 'high',
+        httpStatus,
+        navigationError: effectiveNavError,
+        policy: `X-Frame-Options: ${xfoRaw}`,
+        violatingAncestors: violating,
+        summary: `Blocked by X-Frame-Options: ${xfoRaw}${httpStatus !== null ? ` (server returned HTTP ${httpStatus})` : ''}. Framing is denied for all ancestors.`
+      };
+    }
+    if (xfoTokens.includes('SAMEORIGIN') && targetInfo) {
+      const violating = validAncestors
+        .filter((a) => a.info.origin !== targetInfo.origin)
+        .map((a) => ({ frameId: a.frameId, url: a.url, origin: a.info.origin }));
+      if (violating.length > 0) {
+        const immediateParent = validAncestors[validAncestors.length - 1];
+        const nestedNote = validAncestors.length > 1 && immediateParent.info.origin === targetInfo.origin
+          ? ' Immediate parent is same-origin, but an upper ancestor in the nested iframe chain is cross-origin.'
+          : '';
+        const violatingList = violating.map((v) => `f${v.frameId} (${v.origin})`).join(', ');
+        return {
+          category: 'x_frame_options',
+          confidence: 'high',
+          httpStatus,
+          navigationError: effectiveNavError,
+          policy: `X-Frame-Options: ${xfoRaw}`,
+          violatingAncestors: violating,
+          summary: `Blocked by X-Frame-Options: ${xfoRaw}${httpStatus !== null ? ` (server returned HTTP ${httpStatus})` : ''}. Cross-origin ancestor(s): ${violatingList} vs target ${targetInfo.origin}.${nestedNote}`
+        };
+      }
+    }
+  }
+
+  // 3. Check parent frame CSP frame-src / child-src when blocked before response
+  const errStr = String(effectiveNavError || '');
+  if (/ERR_BLOCKED_BY_(CSP|CLIENT)/i.test(errStr) && parentSecHeaders['content-security-policy'] && targetInfo) {
+    const parentFrame = validAncestors.length > 0 ? validAncestors[validAncestors.length - 1] : null;
+    const parentInfo = parentFrame ? parentFrame.info : null;
+    const parentCsp = parentSecHeaders['content-security-policy'];
+    let dirs = parseCspDirectiveTokens(parentCsp, 'frame-src');
+    if (dirs.length === 0) dirs = parseCspDirectiveTokens(parentCsp, 'child-src');
+    if (dirs.length === 0) dirs = parseCspDirectiveTokens(parentCsp, 'default-src');
+    for (const dir of dirs) {
+      const allowed = dir.tokens.some((tok) => matchesCspSource(targetInfo, tok, parentInfo));
+      if (!allowed) {
+        return {
+          category: 'csp_frame_src',
+          confidence: 'high',
+          httpStatus,
+          navigationError: effectiveNavError,
+          policy: dir.rawDirective,
+          violatingAncestors: parentFrame ? [{ frameId: parentFrame.frameId, url: parentFrame.url, origin: parentFrame.info.origin }] : [],
+          summary: `Blocked by parent frame f${parentFrameId} CSP "${dir.rawDirective}": refused to frame ${targetInfo.origin} (${errStr}).`
+        };
+      }
+    }
+  }
+
+  // 4. ERR_BLOCKED_BY_RESPONSE (CORP / COEP / other response header policy)
+  if (/ERR_BLOCKED_BY_RESPONSE/i.test(errStr)) {
+    const corp = secHeaders['cross-origin-resource-policy'] || '';
+    const parentCoep = parentSecHeaders['cross-origin-embedder-policy'] || '';
+    if (corp || parentCoep) {
+      return {
+        category: 'corp_coep_blocked',
+        confidence: 'medium',
+        httpStatus,
+        navigationError: effectiveNavError,
+        policy: [corp ? `CORP: ${corp}` : '', parentCoep ? `Parent COEP: ${parentCoep}` : ''].filter(Boolean).join('; '),
+        violatingAncestors: [],
+        summary: `Blocked by response isolation policy (${errStr})${httpStatus !== null ? ` after HTTP ${httpStatus}` : ''}: ${[corp ? `Cross-Origin-Resource-Policy=${corp}` : '', parentCoep ? `parent Cross-Origin-Embedder-Policy=${parentCoep}` : ''].filter(Boolean).join(', ')}.`
+      };
+    }
+    return {
+      category: 'blocked_by_response',
+      confidence: 'medium',
+      httpStatus,
+      navigationError: effectiveNavError,
+      policy: cspHeader || xfoRaw || '',
+      violatingAncestors: [],
+      summary: `Frame f${frameId} blocked by browser response policy (${errStr})${httpStatus !== null ? ` after server returned HTTP ${httpStatus}` : ''}. Inspect responseHeaders (CSP frame-ancestors / X-Frame-Options / CORP / COEP).`
+    };
+  }
+
+  // 5. TLS / certificate errors
+  if (/ERR_(CERT|SSL)_/i.test(errStr)) {
+    return {
+      category: 'tls_error',
+      confidence: 'high',
+      httpStatus,
+      navigationError: effectiveNavError,
+      policy: '',
+      violatingAncestors: [],
+      summary: `TLS/certificate error (${errStr}) while loading frame f${frameId}${effectiveUrl ? ` (${effectiveUrl})` : ''}.`
+    };
+  }
+
+  // 6. Transport / DNS / connection errors
+  if (errStr) {
+    return {
+      category: 'network_error',
+      confidence: 'high',
+      httpStatus,
+      navigationError: effectiveNavError,
+      policy: '',
+      violatingAncestors: [],
+      summary: `Navigation failed (${errStr}) for frame f${frameId}${effectiveUrl ? ` (${effectiveUrl})` : ''}${httpStatus !== null ? ` (HTTP ${httpStatus})` : ''}.`
+    };
+  }
+
+  // 7. HTTP 4xx/5xx error
+  if (httpStatus !== null && httpStatus >= 400) {
+    return {
+      category: 'http_error',
+      confidence: 'medium',
+      httpStatus,
+      navigationError: null,
+      policy: '',
+      violatingAncestors: [],
+      summary: `Frame f${frameId}${effectiveUrl ? ` (${effectiveUrl})` : ''} failed with HTTP ${httpStatus}.`
+    };
+  }
+
+  // 8. Pre-existing chrome-error:// frame observed before webRequest/webNavigation listeners saw it
+  return {
+    category: 'frame_error',
+    confidence: 'low',
+    httpStatus,
+    navigationError: null,
+    policy: '',
+    violatingAncestors: [],
+    summary: `Frame f${frameId} committed "${committedUrl || 'chrome-error://chromewebdata/'}" before navigation/response headers were observed. Reload the tab to capture HTTP status, CSP/X-Frame-Options headers, and exact net::ERR_* code.`
+  };
+}
+
+function recordBrowserDiagnostic(tabId, entry) {
+  const list = getTabBrowserDiagnostics(tabId);
+  const now = entry.ts || Date.now();
+  const url = entry.intendedUrl || entry.committedUrl || '';
+  const category = entry.diagnosis?.category || 'frame_error';
+
+  // Deduplicate/upgrade when webRequest.onErrorOccurred, webNavigation.onErrorOccurred, and onCommitted(chrome-error://) fire back-to-back
+  for (let i = list.length - 1; i >= 0; i--) {
+    const prev = list[i];
+    if (now - prev.ts > 1500) break;
+    if (prev.frameId === entry.frameId && (prev.url === url || !prev.url || !url)) {
+      const rank = (cat) => (cat === 'csp_frame_ancestors' || cat === 'x_frame_options' || cat === 'csp_frame_src' ? 3 : (cat === 'frame_error' ? 1 : 2));
+      if (rank(category) >= rank(prev.category) || (!prev.navigationError && entry.navigationError)) {
+        prev.ts = now;
+        prev.parentFrameId = typeof entry.parentFrameId === 'number' ? entry.parentFrameId : prev.parentFrameId;
+        prev.category = category;
+        prev.url = url || prev.url;
+        prev.text = entry.diagnosis?.summary || entry.navigationError || prev.text;
+        prev.navigationError = entry.navigationError || prev.navigationError;
+        prev.httpStatus = typeof entry.httpStatus === 'number' ? entry.httpStatus : prev.httpStatus;
+        prev.responseHeaders = Object.keys(entry.responseHeaders || {}).length > 0 ? entry.responseHeaders : prev.responseHeaders;
+        prev.ancestorChain = (entry.ancestorChain && entry.ancestorChain.length > 0) ? entry.ancestorChain : prev.ancestorChain;
+        prev.diagnosis = entry.diagnosis || prev.diagnosis;
+      }
+      return;
+    }
+  }
+
+  browserDiagSeq += 1;
+  list.push({
+    id: `nav_${browserDiagSeq}`,
+    ts: now,
+    frameId: entry.frameId,
+    parentFrameId: entry.parentFrameId,
+    level: 'error',
+    source: 'webNavigation',
+    category,
+    url,
+    text: entry.diagnosis?.summary || entry.navigationError || 'Frame navigation failed',
+    navigationError: entry.navigationError || null,
+    httpStatus: typeof entry.httpStatus === 'number' ? entry.httpStatus : null,
+    responseHeaders: entry.responseHeaders || {},
+    ancestorChain: entry.ancestorChain || [],
+    diagnosis: entry.diagnosis || null
+  });
+  if (list.length > MAX_BROWSER_DIAGNOSTICS_PER_TAB) {
+    list.splice(0, list.length - MAX_BROWSER_DIAGNOSTICS_PER_TAB);
+  }
+}
+
+function recordFrameFailureEvent({ tabId, frameId, parentFrameId, intendedUrl, committedUrl, navError, ts, matchedReq }) {
+  const navMap = getTabFrameNavMap(tabId);
+  const prev = navMap.get(frameId) || {};
+  const resolvedParent = typeof parentFrameId === 'number' && parentFrameId >= 0
+    ? parentFrameId
+    : (typeof prev.parentFrameId === 'number' ? prev.parentFrameId : (frameId === 0 ? -1 : 0));
+  const resolvedIntended = (intendedUrl && !isErrorPageUrl(intendedUrl))
+    ? intendedUrl
+    : (prev.intendedUrl || matchedReq?.url || '');
+  const req = matchedReq || findLatestFrameRequest(tabId, frameId, resolvedIntended);
+  const parentReq = resolvedParent >= 0 ? findLatestFrameRequest(tabId, resolvedParent) : null;
+  const ancestorChain = buildAncestorChain(tabId, resolvedParent);
+  const effectiveError = navError || prev.lastError || req?.error || null;
+  const resolvedCommitted = committedUrl || prev.committedUrl || 'chrome-error://chromewebdata/';
+
+  const diagnosis = diagnoseFrameFailure({
+    frameId,
+    parentFrameId: resolvedParent,
+    committedUrl: resolvedCommitted,
+    intendedUrl: resolvedIntended || req?.url || '',
+    navError: effectiveError,
+    ancestorChain,
+    matchedReq: req,
+    parentReq
+  });
+
+  const finalUrl = resolvedIntended || req?.url || '';
+  navMap.set(frameId, {
+    ...prev,
+    frameId,
+    parentFrameId: resolvedParent,
+    intendedUrl: finalUrl,
+    committedUrl: resolvedCommitted,
+    lastError: effectiveError,
+    errorAt: ts || Date.now(),
+    status: 'error',
+    lastDiagnosis: diagnosis
+  });
+
+  if (req) {
+    if (effectiveError) req.navigationError = effectiveError;
+    req.diagnosis = diagnosis;
+  }
+
+  // Skip bare ERR_ABORTED noise from normal redirects/SPA cancellations unless a CSP/XFO block was diagnosed
+  const isNoisyAbort = /^net::ERR_ABORTED$/i.test(String(effectiveError || ''))
+    && diagnosis.category !== 'csp_frame_ancestors'
+    && diagnosis.category !== 'x_frame_options'
+    && diagnosis.category !== 'csp_frame_src';
+  if (!isNoisyAbort) {
+    recordBrowserDiagnostic(tabId, {
+      ts: ts || Date.now(),
+      frameId,
+      parentFrameId: resolvedParent,
+      intendedUrl: finalUrl,
+      committedUrl: resolvedCommitted,
+      navigationError: effectiveError,
+      httpStatus: typeof req?.statusCode === 'number' ? req.statusCode : null,
+      responseHeaders: pickSecurityHeaders(req?.responseHeaders),
+      ancestorChain,
+      diagnosis
+    });
+  }
+}
+
+function queryBrowserDiagnostics(tabId, params = {}) {
+  const list = browserDiagnosticsByTab.get(tabId) || [];
+  const explicitFrameId = typeof params.frameId === 'number' ? params.frameId : null;
+  const levels = Array.isArray(params.levels) && params.levels.length > 0
+    ? new Set(params.levels.map((l) => String(l).toLowerCase()))
+    : null;
+  const search = params.search ? String(params.search).toLowerCase() : '';
+
+  const matched = list.filter((item) => {
+    if (explicitFrameId !== null && item.frameId !== explicitFrameId) return false;
+    if (levels) {
+      const isCspLike = item.category === 'csp_frame_ancestors' || item.category === 'csp_frame_src' || item.category === 'x_frame_options';
+      const hitLevel = levels.has(item.level)
+        || levels.has('browser-error')
+        || (isCspLike && levels.has('csp'));
+      if (!hitLevel) return false;
+    }
+    if (search && !String(item.text || '').toLowerCase().includes(search) && !String(item.url || '').toLowerCase().includes(search)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (params.clear) {
+    if (explicitFrameId !== null) {
+      browserDiagnosticsByTab.set(tabId, list.filter((item) => item.frameId !== explicitFrameId));
+    } else {
+      browserDiagnosticsByTab.set(tabId, []);
+    }
+  }
+
+  return matched;
+}
+
 function setupWebRequestListeners() {
   if (!chrome.webRequest) return;
   const filter = { urls: ['<all_urls>'] };
 
   chrome.webRequest.onBeforeRequest.addListener((details) => {
     if (typeof details.tabId !== 'number' || details.tabId < 0) return;
+    const parentFrameId = typeof details.parentFrameId === 'number' ? details.parentFrameId : -1;
     const entry = {
       requestId: details.requestId,
       tabId: details.tabId,
       frameId: details.frameId,
+      parentFrameId,
+      initiator: details.initiator || details.documentUrl || null,
       method: details.method,
       url: details.url,
       type: details.type,
@@ -100,6 +678,8 @@ function setupWebRequestListeners() {
       fromCache: false,
       ip: null,
       error: null,
+      navigationError: null,
+      diagnosis: null,
       responseHeaders: {}
     };
     const list = getTabWebRequests(details.tabId);
@@ -109,22 +689,59 @@ function setupWebRequestListeners() {
       const removed = list.splice(0, list.length - MAX_WEB_REQUESTS_PER_TAB);
       for (const r of removed) webRequestById.delete(r.requestId);
     }
+
+    if (details.type === 'main_frame' || details.type === 'sub_frame') {
+      const navMap = getTabFrameNavMap(details.tabId);
+      const prev = navMap.get(details.frameId) || {};
+      navMap.set(details.frameId, {
+        ...prev,
+        frameId: details.frameId,
+        parentFrameId: parentFrameId >= 0 ? parentFrameId : (typeof prev.parentFrameId === 'number' ? prev.parentFrameId : (details.frameId === 0 ? -1 : 0)),
+        intendedUrl: isErrorPageUrl(details.url) ? (prev.intendedUrl || '') : details.url
+      });
+    }
   }, filter);
+
+  if (chrome.webRequest.onHeadersReceived && typeof chrome.webRequest.onHeadersReceived.addListener === 'function') {
+    chrome.webRequest.onHeadersReceived.addListener((details) => {
+      const entry = webRequestById.get(details.requestId);
+      if (!entry) return;
+      if (details.url && details.url !== entry.url) {
+        if (!entry.redirectedFrom) entry.redirectedFrom = entry.url;
+        entry.url = details.url;
+      }
+      entry.statusCode = details.statusCode;
+      entry.statusLine = details.statusLine || '';
+      if (Array.isArray(details.responseHeaders)) {
+        entry.responseHeaders = extractResponseHeaders(details.responseHeaders);
+      }
+      if ((entry.type === 'main_frame' || entry.type === 'sub_frame') && entry.url && !isErrorPageUrl(entry.url)) {
+        const navMap = getTabFrameNavMap(entry.tabId);
+        const prev = navMap.get(entry.frameId) || {};
+        navMap.set(entry.frameId, {
+          ...prev,
+          frameId: entry.frameId,
+          parentFrameId: entry.parentFrameId >= 0 ? entry.parentFrameId : (typeof prev.parentFrameId === 'number' ? prev.parentFrameId : (entry.frameId === 0 ? -1 : 0)),
+          intendedUrl: entry.url
+        });
+      }
+    }, filter, ['responseHeaders']);
+  }
 
   chrome.webRequest.onCompleted.addListener((details) => {
     const entry = webRequestById.get(details.requestId);
     if (!entry) return;
+    if (details.url && details.url !== entry.url) {
+      if (!entry.redirectedFrom) entry.redirectedFrom = entry.url;
+      entry.url = details.url;
+    }
     entry.statusCode = details.statusCode;
     entry.statusLine = details.statusLine || '';
     entry.fromCache = Boolean(details.fromCache);
     entry.ip = details.ip || null;
     entry.durationMs = Math.max(0, Math.round(details.timeStamp - entry.startedAt));
     if (Array.isArray(details.responseHeaders)) {
-      const hdrs = {};
-      for (const h of details.responseHeaders) {
-        if (h && h.name) hdrs[h.name.toLowerCase()] = String(h.value || '').slice(0, 400);
-      }
-      entry.responseHeaders = hdrs;
+      entry.responseHeaders = extractResponseHeaders(details.responseHeaders);
     }
   }, filter, ['responseHeaders']);
 
@@ -133,6 +750,17 @@ function setupWebRequestListeners() {
     if (!entry) return;
     entry.error = details.error || 'net::ERR_FAILED';
     entry.durationMs = Math.max(0, Math.round(details.timeStamp - entry.startedAt));
+    if (entry.type === 'main_frame' || entry.type === 'sub_frame') {
+      recordFrameFailureEvent({
+        tabId: entry.tabId,
+        frameId: entry.frameId,
+        parentFrameId: entry.parentFrameId,
+        intendedUrl: entry.url,
+        navError: entry.error,
+        ts: Math.round(details.timeStamp || Date.now()),
+        matchedReq: entry
+      });
+    }
   }, filter);
 
   chrome.tabs.onRemoved.addListener((tabId) => {
@@ -141,6 +769,8 @@ function setupWebRequestListeners() {
       for (const r of list) webRequestById.delete(r.requestId);
       webRequestsByTab.delete(tabId);
     }
+    frameNavStateByTab.delete(tabId);
+    browserDiagnosticsByTab.delete(tabId);
   });
 
   if (chrome.windows && chrome.windows.onRemoved) {
@@ -148,6 +778,83 @@ function setupWebRequestListeners() {
       if (workerWindowId === winId) {
         workerWindowId = null;
       }
+    });
+  }
+}
+
+function setupWebNavigationListeners() {
+  if (!chrome.webNavigation) return;
+
+  if (chrome.webNavigation.onBeforeNavigate && typeof chrome.webNavigation.onBeforeNavigate.addListener === 'function') {
+    chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+      if (typeof details.tabId !== 'number' || details.tabId < 0) return;
+      const navMap = getTabFrameNavMap(details.tabId);
+      if (details.frameId === 0) {
+        navMap.clear();
+      }
+      const prev = navMap.get(details.frameId) || {};
+      const parentFrameId = typeof details.parentFrameId === 'number'
+        ? details.parentFrameId
+        : (typeof prev.parentFrameId === 'number' ? prev.parentFrameId : (details.frameId === 0 ? -1 : 0));
+      navMap.set(details.frameId, {
+        frameId: details.frameId,
+        parentFrameId,
+        intendedUrl: isErrorPageUrl(details.url) ? (prev.intendedUrl || '') : (details.url || ''),
+        committedUrl: prev.committedUrl || '',
+        lastError: null,
+        errorAt: null,
+        status: 'loading',
+        lastDiagnosis: null
+      });
+    });
+  }
+
+  if (chrome.webNavigation.onCommitted && typeof chrome.webNavigation.onCommitted.addListener === 'function') {
+    chrome.webNavigation.onCommitted.addListener((details) => {
+      if (typeof details.tabId !== 'number' || details.tabId < 0) return;
+      const navMap = getTabFrameNavMap(details.tabId);
+      const prev = navMap.get(details.frameId) || {};
+      // Preserve parentFrameId from onBeforeNavigate/webRequest because Chrome <106 (MV2 QiAnXin) omits it on onCommitted
+      const parentFrameId = typeof details.parentFrameId === 'number'
+        ? details.parentFrameId
+        : (typeof prev.parentFrameId === 'number' ? prev.parentFrameId : (details.frameId === 0 ? -1 : 0));
+      const committedUrl = details.url || '';
+      if (isErrorPageUrl(committedUrl)) {
+        recordFrameFailureEvent({
+          tabId: details.tabId,
+          frameId: details.frameId,
+          parentFrameId,
+          intendedUrl: prev.intendedUrl || '',
+          committedUrl,
+          navError: prev.lastError || null,
+          ts: Math.round(details.timeStamp || Date.now())
+        });
+      } else {
+        navMap.set(details.frameId, {
+          frameId: details.frameId,
+          parentFrameId,
+          intendedUrl: committedUrl,
+          committedUrl,
+          lastError: null,
+          errorAt: null,
+          status: 'committed',
+          lastDiagnosis: null
+        });
+      }
+    });
+  }
+
+  if (chrome.webNavigation.onErrorOccurred && typeof chrome.webNavigation.onErrorOccurred.addListener === 'function') {
+    chrome.webNavigation.onErrorOccurred.addListener((details) => {
+      if (typeof details.tabId !== 'number' || details.tabId < 0) return;
+      recordFrameFailureEvent({
+        tabId: details.tabId,
+        frameId: details.frameId,
+        parentFrameId: typeof details.parentFrameId === 'number' ? details.parentFrameId : -1,
+        intendedUrl: details.url || '',
+        navError: details.error || 'net::ERR_FAILED',
+        ts: Math.round(details.timeStamp || Date.now())
+      });
     });
   }
 }
@@ -222,6 +929,7 @@ async function ensureWorkerWindow(initialUrl = 'about:blank') {
 }
 
 setupWebRequestListeners();
+setupWebNavigationListeners();
 
 function logAction(entry) {
   actionLogs.unshift(entry);
@@ -552,23 +1260,100 @@ async function sendToFrame(tabId, frameId, action, params = {}) {
   }
 }
 
-async function getTabFrames(tabId, maxFrames = 15) {
+function buildFailedFrameReport(tabId, rawFrame, liveFramesById) {
+  const navMap = frameNavStateByTab.get(tabId);
+  const navState = navMap ? navMap.get(rawFrame.frameId) : null;
+  const parentFrameId = typeof rawFrame.parentFrameId === 'number'
+    ? rawFrame.parentFrameId
+    : (typeof navState?.parentFrameId === 'number' ? navState.parentFrameId : (rawFrame.frameId === 0 ? -1 : 0));
+  const committedUrl = rawFrame.url || navState?.committedUrl || 'chrome-error://chromewebdata/';
+  const initialIntended = navState?.intendedUrl || '';
+  const matchedReq = findLatestFrameRequest(tabId, rawFrame.frameId, initialIntended);
+  const intendedUrl = initialIntended || matchedReq?.url || '';
+  const parentReq = parentFrameId >= 0 ? findLatestFrameRequest(tabId, parentFrameId) : null;
+  const ancestorChain = buildAncestorChain(tabId, parentFrameId, liveFramesById);
+  const navError = navState?.lastError || matchedReq?.error || null;
+
+  const diagnosis = diagnoseFrameFailure({
+    frameId: rawFrame.frameId,
+    parentFrameId,
+    committedUrl,
+    intendedUrl,
+    navError,
+    ancestorChain,
+    matchedReq,
+    parentReq
+  });
+
+  return {
+    frameId: rawFrame.frameId,
+    parentFrameId,
+    committedUrl,
+    intendedUrl,
+    errorOccurred: true,
+    navigationError: navError,
+    httpStatus: typeof matchedReq?.statusCode === 'number' ? matchedReq.statusCode : null,
+    responseHeaders: pickSecurityHeaders(matchedReq?.responseHeaders),
+    ancestorChain,
+    diagnosis
+  };
+}
+
+async function inspectTabFrames(tabId, maxFrames = 15) {
   try {
     const frames = await callChrome(chrome.webNavigation, 'getAllFrames', { tabId });
     if (!Array.isArray(frames) || frames.length === 0) {
-      return [{ frameId: 0, parentFrameId: -1, url: '' }];
+      return {
+        scriptableFrames: [{ frameId: 0, parentFrameId: -1, url: '' }],
+        failedFrames: [],
+        allFrames: [{ frameId: 0, parentFrameId: -1, url: '' }]
+      };
     }
-    const sorted = frames
-      .filter((f) => f.frameId === 0 || isFrameScriptableUrl(f.url))
-      .sort((a, b) => a.frameId - b.frameId)
-      .slice(0, maxFrames);
-    if (!sorted.some((f) => f.frameId === 0)) {
-      sorted.unshift({ frameId: 0, parentFrameId: -1, url: '' });
+
+    const liveFramesById = new Map();
+    for (const f of frames) {
+      liveFramesById.set(f.frameId, f);
     }
-    return sorted;
+
+    const failedFrames = [];
+    const scriptable = [];
+    for (const f of frames) {
+      const isFailed = Boolean(f.errorOccurred) || isErrorPageUrl(f.url);
+      if (isFailed) {
+        failedFrames.push(buildFailedFrameReport(tabId, f, liveFramesById));
+        continue;
+      }
+      if (f.frameId === 0 || isFrameScriptableUrl(f.url)) {
+        scriptable.push(f);
+      }
+    }
+
+    scriptable.sort((a, b) => a.frameId - b.frameId);
+    failedFrames.sort((a, b) => a.frameId - b.frameId);
+
+    const slicedScriptable = scriptable.slice(0, maxFrames);
+    const mainFailed = failedFrames.some((f) => f.frameId === 0);
+    if (!mainFailed && !slicedScriptable.some((f) => f.frameId === 0)) {
+      slicedScriptable.unshift({ frameId: 0, parentFrameId: -1, url: '' });
+    }
+
+    return {
+      scriptableFrames: slicedScriptable,
+      failedFrames,
+      allFrames: frames
+    };
   } catch {
-    return [{ frameId: 0, parentFrameId: -1, url: '' }];
+    return {
+      scriptableFrames: [{ frameId: 0, parentFrameId: -1, url: '' }],
+      failedFrames: [],
+      allFrames: [{ frameId: 0, parentFrameId: -1, url: '' }]
+    };
   }
+}
+
+async function getTabFrames(tabId, maxFrames = 15) {
+  const inspected = await inspectTabFrames(tabId, maxFrames);
+  return inspected.scriptableFrames;
 }
 
 function parseFrameFromRef(ref) {
@@ -601,6 +1386,36 @@ function prefixFrameRefs(value, frameId) {
   return out;
 }
 
+function enrichFailedFramesWithDomIframes(failedFrames, frameResults) {
+  if (!Array.isArray(failedFrames) || failedFrames.length === 0) return failedFrames;
+  const iframesByParentFrame = new Map();
+  for (const fr of frameResults) {
+    if (Array.isArray(fr.data?.iframes) && fr.data.iframes.length > 0) {
+      iframesByParentFrame.set(fr.frameId, fr.data.iframes);
+    }
+  }
+  return failedFrames.map((ff) => {
+    const parentIframes = iframesByParentFrame.get(ff.parentFrameId);
+    if (!parentIframes || parentIframes.length === 0) return ff;
+    const matchedDomIframe = ff.intendedUrl
+      ? parentIframes.find((item) => item.resolvedSrc === ff.intendedUrl || item.src === ff.intendedUrl)
+      : (parentIframes.length === 1 ? parentIframes[0] : null);
+    if (!matchedDomIframe) return ff;
+    return {
+      ...ff,
+      intendedUrl: ff.intendedUrl || matchedDomIframe.resolvedSrc || matchedDomIframe.src || '',
+      domIframe: {
+        ref: matchedDomIframe.ref,
+        id: matchedDomIframe.id,
+        name: matchedDomIframe.name,
+        src: matchedDomIframe.src,
+        resolvedSrc: matchedDomIframe.resolvedSrc,
+        sandbox: matchedDomIframe.sandbox
+      }
+    };
+  });
+}
+
 async function handleMultiFrameObservation(tab, action, params) {
   if (isRestrictedUrl(tab.url)) {
     throw new Error(`Cannot inspect restricted Chrome page: ${tab.url}`);
@@ -608,11 +1423,20 @@ async function handleMultiFrameObservation(tab, action, params) {
 
   const explicitFrameId = typeof params.frameId === 'number' ? params.frameId : null;
   const includeAllFrames = explicitFrameId === null && params.allFrames !== false;
+  const inspected = await inspectTabFrames(tab.id, params.maxFrames || 15);
   const frames = explicitFrameId !== null
-    ? [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }]
+    ? (inspected.failedFrames.some((f) => f.frameId === explicitFrameId)
+      ? []
+      : [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }])
     : includeAllFrames
-      ? await getTabFrames(tab.id, params.maxFrames || 15)
-      : [{ frameId: 0, parentFrameId: -1, url: tab.url }];
+      ? inspected.scriptableFrames
+      : (inspected.failedFrames.some((f) => f.frameId === 0)
+        ? []
+        : [{ frameId: 0, parentFrameId: -1, url: tab.url }]);
+
+  const scopedFailedFrames = explicitFrameId !== null
+    ? inspected.failedFrames.filter((f) => f.frameId === explicitFrameId)
+    : (includeAllFrames ? inspected.failedFrames : inspected.failedFrames.filter((f) => f.frameId === 0));
 
   const frameResults = [];
   const skippedFrames = [];
@@ -644,8 +1468,24 @@ async function handleMultiFrameObservation(tab, action, params) {
   }));
 
   frameResults.sort((a, b) => a.frameId - b.frameId);
+  const failedFrames = enrichFailedFramesWithDomIframes(scopedFailedFrames, frameResults);
+
+  for (const ff of failedFrames) {
+    skippedFrames.push({
+      frameId: ff.frameId,
+      parentFrameId: ff.parentFrameId,
+      url: ff.committedUrl,
+      intendedUrl: ff.intendedUrl,
+      errorOccurred: true,
+      navigationError: ff.navigationError,
+      httpStatus: ff.httpStatus,
+      reason: ff.diagnosis?.summary || `Frame failed to load (${ff.committedUrl})`
+    });
+  }
+
   if (frameResults.length === 0) {
-    const firstReason = skippedFrames[0]?.reason || 'No accessible frame responded';
+    const firstDiag = failedFrames[0]?.diagnosis?.summary;
+    const firstReason = firstDiag || skippedFrames[0]?.reason || 'No accessible frame responded';
     throw new Error(`Failed to inspect tab ${tab.id} (${tab.url}): ${firstReason}`);
   }
 
@@ -668,6 +1508,7 @@ async function handleMultiFrameObservation(tab, action, params) {
         url: sf.url,
         title: sf.data.title,
         overlays: sf.data.overlays,
+        iframes: sf.data.iframes,
         elements: sf.data.elements,
         elementCount: sf.data.elementCount
       })),
@@ -677,6 +1518,7 @@ async function handleMultiFrameObservation(tab, action, params) {
         url: f.url,
         elementCount: f.data.elementCount ?? 0
       })),
+      failedFrames,
       skippedFrames
     };
   }
@@ -702,6 +1544,7 @@ async function handleMultiFrameObservation(tab, action, params) {
         parentFrameId: f.parentFrameId,
         url: f.url
       })),
+      failedFrames,
       skippedFrames
     };
   }
@@ -718,6 +1561,7 @@ async function handleMultiFrameObservation(tab, action, params) {
     tabUrl: tab.url,
     totalMatches: matches.length,
     matches,
+    failedFrames,
     skippedFrames
   };
 }
@@ -767,7 +1611,7 @@ function queryWebRequestBuffer(tabId, params = {}) {
     if (types && !types.has(String(item.type).toLowerCase())) return false;
     if (statusMin !== null && (item.statusCode === null || item.statusCode < statusMin)) return false;
     if (statusMax !== null && (item.statusCode === null || item.statusCode > statusMax)) return false;
-    if (failedOnly && !(item.error || (item.statusCode !== null && item.statusCode >= 400))) return false;
+    if (failedOnly && !(item.error || item.navigationError || (item.statusCode !== null && item.statusCode >= 400))) return false;
     return true;
   });
 
@@ -799,13 +1643,22 @@ async function handleConsoleOrNetwork(tab, action, params) {
 
   const explicitFrameId = typeof params.frameId === 'number' ? params.frameId : null;
   const includeAllFrames = explicitFrameId === null && params.allFrames !== false;
+  const inspected = await inspectTabFrames(tab.id, params.maxFrames || 15);
   const frames = needPageHook
     ? (explicitFrameId !== null
-      ? [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }]
+      ? (inspected.failedFrames.some((f) => f.frameId === explicitFrameId)
+        ? []
+        : [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }])
       : includeAllFrames
-        ? await getTabFrames(tab.id, params.maxFrames || 15)
-        : [{ frameId: 0, parentFrameId: -1, url: tab.url }])
+        ? inspected.scriptableFrames
+        : (inspected.failedFrames.some((f) => f.frameId === 0)
+          ? []
+          : [{ frameId: 0, parentFrameId: -1, url: tab.url }]))
     : [];
+
+  const scopedFailedFrames = explicitFrameId !== null
+    ? inspected.failedFrames.filter((f) => f.frameId === explicitFrameId)
+    : (includeAllFrames ? inspected.failedFrames : inspected.failedFrames.filter((f) => f.frameId === 0));
 
   const entries = [];
   const framesSummary = [];
@@ -849,10 +1702,60 @@ async function handleConsoleOrNetwork(tab, action, params) {
     }));
   }
 
+  for (const ff of scopedFailedFrames) {
+    skippedFrames.push({
+      frameId: ff.frameId,
+      parentFrameId: ff.parentFrameId,
+      url: ff.committedUrl,
+      intendedUrl: ff.intendedUrl,
+      errorOccurred: true,
+      navigationError: ff.navigationError,
+      httpStatus: ff.httpStatus,
+      reason: ff.diagnosis?.summary || `Frame failed to load (${ff.committedUrl})`
+    });
+  }
+
   const limit = Math.min(300, Math.max(1, Number(params.limit) || (action === 'console' ? 100 : 50)));
   if (action === 'console') {
-    entries.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-    const sliced = entries.length > limit ? entries.slice(entries.length - limit) : entries;
+    const navDiagnostics = queryBrowserDiagnostics(tab.id, params);
+    const coveredFrameIds = new Set(navDiagnostics.map((d) => d.frameId));
+    const levelsFilter = Array.isArray(params.levels) && params.levels.length > 0
+      ? new Set(params.levels.map((l) => String(l).toLowerCase()))
+      : null;
+    const searchFilter = params.search ? String(params.search).toLowerCase() : '';
+    const synthesized = [];
+    for (const ff of scopedFailedFrames) {
+      if (coveredFrameIds.has(ff.frameId)) continue;
+      const cat = ff.diagnosis?.category || 'frame_error';
+      const isCspLike = cat === 'csp_frame_ancestors' || cat === 'csp_frame_src' || cat === 'x_frame_options';
+      if (levelsFilter && !(levelsFilter.has('error') || levelsFilter.has('browser-error') || (isCspLike && levelsFilter.has('csp')))) {
+        continue;
+      }
+      const text = ff.diagnosis?.summary || `Frame f${ff.frameId} failed to load (${ff.committedUrl})`;
+      const url = ff.intendedUrl || ff.committedUrl || '';
+      if (searchFilter && !text.toLowerCase().includes(searchFilter) && !url.toLowerCase().includes(searchFilter)) {
+        continue;
+      }
+      synthesized.push({
+        id: `frame_${ff.frameId}`,
+        ts: Date.now(),
+        frameId: ff.frameId,
+        parentFrameId: ff.parentFrameId,
+        level: 'error',
+        source: 'webNavigation',
+        category: cat,
+        url,
+        text,
+        navigationError: ff.navigationError || null,
+        httpStatus: ff.httpStatus,
+        responseHeaders: ff.responseHeaders || {},
+        ancestorChain: ff.ancestorChain || [],
+        diagnosis: ff.diagnosis || null
+      });
+    }
+    const mergedEntries = [...entries, ...navDiagnostics, ...synthesized];
+    mergedEntries.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    const sliced = mergedEntries.length > limit ? mergedEntries.slice(mergedEntries.length - limit) : mergedEntries;
     return {
       tabId: tab.id,
       tabUrl: tab.url,
@@ -860,9 +1763,10 @@ async function handleConsoleOrNetwork(tab, action, params) {
       note: hookNewlyInjected
         ? 'Page hook was just injected into this already-open tab; console logs emitted after this point will be captured.'
         : undefined,
-      totalMatched: entries.length,
+      totalMatched: mergedEntries.length,
       entries: sliced,
       framesSummary,
+      failedFrames: scopedFailedFrames,
       skippedFrames
     };
   }
@@ -889,6 +1793,7 @@ async function handleConsoleOrNetwork(tab, action, params) {
   }
   if (needWebRequest) {
     result.browserRequests = queryWebRequestBuffer(tab.id, params);
+    result.failedFrames = scopedFailedFrames;
   }
   return result;
 }

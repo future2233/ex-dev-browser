@@ -237,6 +237,101 @@
       }
     });
 
+    // 2b. Capture in-document CSP violations (securitypolicyviolation & ReportingObserver)
+    const recentCspKeys = new Map();
+    function pushCspViolation(info) {
+      const directive = info.effectiveDirective || info.violatedDirective || 'unknown';
+      const blocked = info.blockedURI || '(inline/eval)';
+      const disposition = info.disposition || 'enforce';
+      const dedupKey = `${directive}|${blocked}|${disposition}|${info.sourceFile || ''}|${info.line || 0}`;
+      const now = Date.now();
+      const prevTs = recentCspKeys.get(dedupKey);
+      if (prevTs && now - prevTs < 300) return;
+      recentCspKeys.set(dedupKey, now);
+      if (recentCspKeys.size > 100) {
+        for (const [k, ts] of recentCspKeys.entries()) {
+          if (now - ts > 2000) recentCspKeys.delete(k);
+        }
+      }
+
+      const msg = `CSP violation (${disposition}): directive "${directive}" blocked "${blocked}"`;
+      pushConsole(disposition === 'report' ? 'warn' : 'error', msg, {
+        source: info.source || 'securitypolicyviolation',
+        category: 'csp-violation',
+        csp: {
+          violatedDirective: info.violatedDirective || '',
+          effectiveDirective: info.effectiveDirective || '',
+          blockedURI: info.blockedURI || '',
+          originalPolicy: truncate(info.originalPolicy || '', 800),
+          disposition,
+          statusCode: info.statusCode || 0,
+          sourceFile: info.sourceFile || '',
+          line: info.line || 0,
+          column: info.column || 0
+        }
+      });
+    }
+
+    const cspEventTarget = doc || win;
+    if (cspEventTarget && typeof cspEventTarget.addEventListener === 'function') {
+      cspEventTarget.addEventListener('securitypolicyviolation', (event) => {
+        try {
+          if (!event) return;
+          pushCspViolation({
+            source: 'securitypolicyviolation',
+            violatedDirective: event.violatedDirective || '',
+            effectiveDirective: event.effectiveDirective || '',
+            blockedURI: event.blockedURI || '',
+            originalPolicy: event.originalPolicy || '',
+            disposition: event.disposition || 'enforce',
+            statusCode: event.statusCode || 0,
+            sourceFile: event.sourceFile || '',
+            line: event.lineNumber || 0,
+            column: event.columnNumber || 0
+          });
+        } catch {
+          // ignore
+        }
+      }, true);
+    }
+
+    if (typeof win.ReportingObserver === 'function') {
+      try {
+        const observer = new win.ReportingObserver((reports) => {
+          try {
+            for (const report of reports || []) {
+              if (!report) continue;
+              const body = report.body || {};
+              if (report.type === 'csp-violation') {
+                pushCspViolation({
+                  source: 'ReportingObserver',
+                  violatedDirective: body.effectiveDirective || '',
+                  effectiveDirective: body.effectiveDirective || '',
+                  blockedURI: body.blockedURL || body.blockedURI || '',
+                  originalPolicy: body.originalPolicy || '',
+                  disposition: body.disposition || 'enforce',
+                  statusCode: body.statusCode || 0,
+                  sourceFile: body.sourceFile || '',
+                  line: body.lineNumber || 0,
+                  column: body.columnNumber || 0
+                });
+              } else if (report.type === 'intervention' && body.message) {
+                pushConsole('warn', `Browser intervention: ${truncate(body.message, 1000)}`, {
+                  source: 'ReportingObserver',
+                  category: 'intervention'
+                });
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }, { types: ['csp-violation', 'intervention'], buffered: true });
+        observer.observe();
+      } catch {
+        // Older Chrome (80/90) may not support csp-violation in ReportingObserver; silently skip
+      }
+    }
+
     // 3. Wrap window.fetch passively
     if (typeof win.fetch === 'function') {
       const origFetch = win.fetch.bind(win);
@@ -429,7 +524,11 @@
       const limit = Math.min(300, Math.max(1, Number(params.limit) || 100));
 
       let items = consoleLogs.filter((item) => {
-        if (levels && !levels.has(item.level)) return false;
+        if (levels) {
+          const isCsp = item.category === 'csp-violation' || item.source === 'securitypolicyviolation';
+          const levelMatched = levels.has(item.level) || (isCsp && (levels.has('csp') || levels.has('security')));
+          if (!levelMatched) return false;
+        }
         if (search && !item.text.toLowerCase().includes(search)) return false;
         return true;
       });

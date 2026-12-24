@@ -10,12 +10,12 @@
 | | `browser_activate_tab` | `activate_tab` | `tabId`, `focusWindow` |
 | | `browser_close_tab` | `close_tab` | `tabId` |
 | | `browser_navigate` | `navigate` | `tabId`, `type` (`url`/`reload`/`back`/`forward`), `url`, `ignoreCache`, `waitUntil`, `timeoutMs` |
-| **Perception & Data** | `browser_snapshot` | `snapshot` | `tabId`, `frameId`, `allFrames`, `rootSelector`, `maxElements`, `visibleOnly`, `pierceShadow`, `includeTextOutline` |
-| | `browser_get_page_data` | `get_page_data` | `tabId`, `selector`, `sections` (`meta`/`text`/`markdown`/`forms`/`tables`/`links`/`images`/`overlays`/`html`), `offset`, `maxChars`, `includeHtml`, `htmlOffset`, `maxHtmlChars` |
+| **Perception & Data** | `browser_snapshot` | `snapshot` | `tabId`, `frameId`, `allFrames`, `rootSelector`, `maxElements`, `visibleOnly`, `pierceShadow`, `includeTextOutline` — also returns `iframes` & `failedFrames` diagnostics |
+| | `browser_get_page_data` | `get_page_data` | `tabId`, `selector`, `sections` (`meta`/`text`/`markdown`/`forms`/`tables`/`links`/`images`/`overlays`/`iframes`/`html`), `offset`, `maxChars`, `includeHtml`, `htmlOffset`, `maxHtmlChars` |
 | | `browser_query` | `query` | `tabId`, `selector` (supports `>>>`), `xpath`, `text`, `exact`, `role`, `tag`, `visibleOnly`, `pierceShadow`, `includeHtml`, `maxResults` |
 | | `browser_screenshot` | `screenshot` | `tabId`, `format` (`png`/`jpeg`), `quality`, `activateIfNeeded`, `savePath` |
 | | `browser_storage` | `storage` | `tabId`, `area` (`state`/`local`/`session`/`cookies`), `operation` (`get`/`set`/`remove`/`clear`), `key`, `value` |
-| **Observability** | `browser_console` | `console` | `tabId`, `frameId`, `allFrames`, `levels` (`log`/`info`/`warn`/`error`/`debug`/`pageerror`), `search`, `limit`, `clear` |
+| **Observability** | `browser_console` | `console` | `tabId`, `frameId`, `allFrames`, `levels` (`log`/`info`/`warn`/`error`/`debug`/`pageerror`/`csp`/`browser-error`), `search`, `limit`, `clear` |
 | | `browser_network` | `network` | `tabId`, `source` (`all`/`api`/`webRequest`), `urlContains`, `method`, `statusMin`, `statusMax`, `failedOnly`, `resourceTypes`, `includeBodies`, `maxBodyChars`, `limit`, `clear` |
 | **Interaction** | `browser_click` | `click` | `ref`/`selector`/`xpath`/`text`/`x,y`, `button`, `clickCount`, `modifiers`, `scrollIntoView`, `waitAfterMs` |
 | | `browser_fill` | `fill` | target + `value`, `mode` (`set`/`type`/`append`), `clear`, `delayMs`, `pressEnter`, `blur` |

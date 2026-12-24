@@ -59,12 +59,13 @@ Always locate targets by fresh `ref` from `browser_snapshot` / `browser_query`, 
 - **Deterministic Waiting (`browser_wait`)**:
   - Prefer condition waits over blind sleeps: `selector` + `state` (`visible`/`attached`/`hidden`/`detached`), `text`, `urlContains`/`urlRegex`, or `domStableMs` (ideal after SPA tab switches or search queries).
 
-## 4. Zero-CDP Console & Network Observability
+## 4. Zero-CDP Console, Network & Frame-Error Observability
 
-- **`browser_console`**: reads passively buffered `log`/`info`/`warn`/`error`/`debug` and uncaught `pageerror` / unhandled promise rejections across frames (never triggers object getters).
+- **`browser_console`**: reads passively buffered `log`/`info`/`warn`/`error`/`debug`, uncaught `pageerror`/unhandled promise rejections, in-document `securitypolicyviolation` CSP violations, and browser-level `webNavigation` frame failure diagnostics (`source: "webNavigation"`, e.g. `CSP frame-ancestors`, `X-Frame-Options`, `net::ERR_*`) across frames (never triggers object getters).
 - **`browser_network`**: dual-source passive capture:
   - `apiRequests` (`source="api"` or `"all"`): `fetch` / `XHR` request & JSON/text response bodies (automatically skips `text/event-stream` SSE so streaming apps are never blocked).
-  - `browserRequests` (`source="webRequest"` or `"all"`): browser-level status codes, response headers, and `net::ERR_*` failures via `chrome.webRequest`.
+  - `browserRequests` (`source="webRequest"` or `"all"`): browser-level status codes, `onHeadersReceived` response headers (preserving `Content-Security-Policy` / `X-Frame-Options` even when aborted by `net::ERR_BLOCKED_BY_RESPONSE`), `parentFrameId`, and `failedFrames` diagnostics via `chrome.webRequest` + `chrome.webNavigation`.
+- **Failed / `chrome-error://` Iframes**: when an `iframe` commits `chrome-error://chromewebdata/` (which content scripts cannot enter), `browser_snapshot`, `browser_get_page_data`, `browser_console`, and `browser_network` automatically surface it in `failedFrames` with the intended URL, full ancestor chain, HTTP status, security headers, `net::ERR_*` error code, and deterministic root-cause `diagnosis` (including nested `frame-ancestors` / `X-Frame-Options` ancestor violations). If the tab was already broken before extension load, reload once via `browser_navigate({ type: "reload" })` to capture live headers.
 - **MV2 (QiAnXin Browser) Nuance**:
   - On MV2, `page-hook.js` is injected via `page-hook-loader.js` into the page's MAIN world. If a target site enforces an ultra-strict `script-src` CSP that blocks extension `<script src>` tags, `hookActive` may remain `false`; in that case, use `browser_network({ source: "webRequest" })` for HTTP diagnostics—all DOM reading, interaction, and screenshot tools remain 100% unaffected.
   - Already-open tabs before extension load receive on-demand injection on first `browser_console` / `browser_network` call (capturing events emitted thereafter).

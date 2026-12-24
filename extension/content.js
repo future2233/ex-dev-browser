@@ -709,6 +709,29 @@
       return controls;
     }
 
+    function extractIframes(rootEl, maxIframes = 50) {
+      const iframes = [];
+      for (const el of deepQuerySelectorAll('iframe', rootEl, true)) {
+        if (iframes.length >= maxIframes) break;
+        const item = {
+          ref: registerElement(el),
+          id: el.id || '',
+          name: el.getAttribute('name') || '',
+          title: el.getAttribute('title') || '',
+          src: el.getAttribute('src') || '',
+          resolvedSrc: el.src || '',
+          visible: isElementVisible(el),
+          rect: getRectInfo(el)
+        };
+        const sandbox = el.getAttribute('sandbox');
+        if (sandbox !== null) item.sandbox = sandbox;
+        const allow = el.getAttribute('allow');
+        if (allow) item.allow = truncateText(allow, 200);
+        iframes.push(item);
+      }
+      return iframes;
+    }
+
     function snapshot(params = {}) {
       const maxElements = Math.min(2000, Math.max(10, Number(params.maxElements) || 250));
       const visibleOnly = params.visibleOnly !== false;
@@ -737,6 +760,7 @@
 
       const activeEl = doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : null;
       const overlays = detectOverlays();
+      const iframes = extractIframes(rootEl);
       const scrollEl = doc.scrollingElement || doc.documentElement || doc.body;
 
       const data = {
@@ -762,6 +786,10 @@
         truncated: totalInteractive > elements.length,
         elements
       };
+
+      if (iframes.length > 0) {
+        data.iframes = iframes;
+      }
 
       if (params.includeTextOutline) {
         data.textOutline = truncateText(extractReadableText(rootEl), Number(params.maxTextChars) || 4000);
@@ -879,6 +907,13 @@
 
       if (requested.has('overlays')) {
         data.overlays = detectOverlays();
+      }
+
+      if (requested.has('iframes')) {
+        data.iframes = extractIframes(rootEl);
+      } else if (requested.has('meta')) {
+        const iframes = extractIframes(rootEl);
+        if (iframes.length > 0) data.iframes = iframes;
       }
 
       if (params.includeHtml || requested.has('html')) {
