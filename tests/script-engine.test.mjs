@@ -95,12 +95,22 @@ test('content.js buildStableLocators filters dynamic IDs/classes, detects passwo
     doc.getElementById('result').textContent = 'SHADOW_CLICKED';
   });
 
-  // 1. Dynamic ID el-id-998877 should NOT be picked as #el-id-998877; should prefer [name="username"]
+  // 1. Dynamic ID el-id-998877 & Element Plus el-id-1024-196 should NOT be picked as #id
   const userEl = doc.getElementById('el-id-998877');
   const userLocs = engine.buildStableLocators(userEl);
   assert.equal(userLocs.sensitive, false);
   assert.ok(userLocs.locators.length >= 2);
   assert.equal(userLocs.locators[0].selector, 'input[name="username"]');
+
+  // 1b. Element Plus hyphenated dynamic id & dynamic radio name are both filtered out
+  const epInput = doc.createElement('input');
+  epInput.id = 'el-id-1024-196';
+  epInput.name = 'el-id-1024-12';
+  epInput.setAttribute('placeholder', 'Pick a date');
+  doc.getElementById('login-form').appendChild(epInput);
+  const epLocs = engine.buildStableLocators(epInput);
+  assert.equal(epLocs.locators[0].selector, 'input[placeholder="Pick a date"]');
+  assert.ok(!JSON.stringify(epLocs.locators).includes('el-id-1024'));
 
   // 2. Password input flagged sensitive: true
   const pwdEl = doc.getElementById('pwd-box');

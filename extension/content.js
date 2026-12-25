@@ -373,7 +373,7 @@
       if (!id || typeof id !== 'string') return true;
       if (id.length > 64) return true;
       if (/^:r[0-9a-z]+:$/i.test(id)) return true; // React useId
-      if (/^(el-id|ant-|rc_select_|mui-|headlessui-|radix-|downshift-|ember|react-select-)\d/i.test(id)) return true;
+      if (/^(el-id[-_]?|ant[-_]|rc_select_|mui[-_]|headlessui[-_]|radix[-_]|downshift[-_]|ember|react-select[-_])\d/i.test(id)) return true;
       if (/^\d+$/.test(id)) return true;
       if (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id)) return true; // UUID
       if (/\d{5,}/.test(id)) return true; // long numeric nonce
@@ -431,6 +431,7 @@
       for (const attr of stableAttrs) {
         const val = el.getAttribute(attr);
         if (!val || val.length > 80) continue;
+        if (attr === 'name' && isLikelyDynamicId(val)) continue;
         const sel = `${tag}[${attr}="${escapeCssAttrValue(val)}"]`;
         if (matchesUniquelyInRoot(sel, el, rootNode)) return sel;
       }
@@ -446,7 +447,7 @@
       if (tag === 'input') {
         const t = (el.type || 'text').toLowerCase();
         const name = el.getAttribute('name');
-        if (name) {
+        if (name && !isLikelyDynamicId(name)) {
           const sel = `input[type="${escapeCssAttrValue(t)}"][name="${escapeCssAttrValue(name)}"]`;
           if (matchesUniquelyInRoot(sel, el, rootNode)) return sel;
         }
@@ -490,7 +491,7 @@
         let seg = cTag;
         const cName = cur.getAttribute('name');
         const cRole = cur.getAttribute('role');
-        if (cName && cName.length <= 60) {
+        if (cName && cName.length <= 60 && !isLikelyDynamicId(cName)) {
           seg += `[name="${escapeCssAttrValue(cName)}"]`;
         } else if (cRole && ['dialog', 'main', 'navigation', 'form', 'tablist', 'listbox'].includes(cRole)) {
           seg += `[role="${escapeCssAttrValue(cRole)}"]`;
@@ -562,6 +563,7 @@
       for (const attr of ['data-testid', 'data-test', 'name', 'aria-label', 'placeholder']) {
         const val = el.getAttribute(attr);
         if (!val || val.length > 80) continue;
+        if (attr === 'name' && isLikelyDynamicId(val)) continue;
         const xp = `//${tag}[@${attr}=${quoteXPathLiteral(val)}]`;
         try {
           const hits = queryXPath(xp, doc);
@@ -1951,10 +1953,18 @@
         : el.querySelector?.('input[type="checkbox"], input[type="radio"]');
 
       if (nativeCheck) {
+        const wrapperEl = resolved.element;
+        const hiddenNative = wrapperEl !== nativeCheck && !isElementVisible(nativeCheck);
         el = nativeCheck;
         const current = Boolean(el.checked);
         if (current !== desired) {
-          performClickOnElement(el, { scrollIntoView: true });
+          if (hiddenNative) {
+            performClickOnElement(wrapperEl, { scrollIntoView: true });
+            await sleep(40);
+          }
+          if (Boolean(el.checked) !== desired) {
+            performClickOnElement(el, { scrollIntoView: true });
+          }
           if (Boolean(el.checked) !== desired) {
             el.checked = desired;
             const EventCtor = win.Event || globalScope.Event;
@@ -1962,10 +1972,11 @@
             el.dispatchEvent(new EventCtor('change', { bubbles: true }));
           }
         }
+        const locatorEl = hiddenNative ? wrapperEl : el;
         const data = {
           changed: current !== Boolean(el.checked),
           checked: Boolean(el.checked),
-          target: describeActionTarget(el, false),
+          target: describeActionTarget(locatorEl, false),
           currentUrl: win.location?.href || ''
         };
         if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
