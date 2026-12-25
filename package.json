@@ -1,6 +1,6 @@
 {
   "name": "ex-dev",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local Chrome MV3 browser extension + MCP bridge for dynamic page data extraction and full browser automation",
   "private": true,
   "type": "module",

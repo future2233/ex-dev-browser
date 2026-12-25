@@ -83,7 +83,7 @@ export function createHttpMcpServer(options = {}) {
         res.end(JSON.stringify({
           ok: true,
           service: 'ex-dev-mcp-http',
-          version: '1.0.0',
+          version: '1.1.0',
           mcpEndpoint: `http://${host}:${server.address()?.port ?? mcpPort}/mcp`,
           bridge: bridgeStatus
         }));
@@ -134,7 +134,7 @@ export function createHttpMcpServer(options = {}) {
 
     const mcpServer = new McpServer({
       name: 'ex-dev-browser',
-      version: '1.0.0'
+      version: '1.1.0'
     });
     registerBrowserTools(mcpServer, bridge);
 

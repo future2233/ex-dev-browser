@@ -15,7 +15,7 @@ export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 19366;
 export const DEFAULT_RPC_TIMEOUT_MS = Math.max(1000, Number(process.env.EX_DEV_RPC_TIMEOUT_MS) || 30000);
 export const BRIDGE_SERVICE_NAME = 'ex-dev-bridge';
-export const BRIDGE_VERSION = '1.0.0';
+export const BRIDGE_VERSION = '1.1.0';
 
 export function loadDefaultPinnedExtensionId() {
   try {

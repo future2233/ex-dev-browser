@@ -48,7 +48,7 @@ async function main() {
 
   const server = new McpServer({
     name: 'ex-dev-browser',
-    version: '1.0.0'
+    version: '1.1.0'
   });
 
   registerBrowserTools(server, bridge);

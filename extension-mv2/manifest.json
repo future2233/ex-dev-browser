@@ -3,7 +3,7 @@
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw4R/VFYx5s6bzPDZ2urWu3aYBAAVODcU/c0m3KrnOFidDJi/kNlAR2AMYjPxBamFQHxG2dtjsn+30RS+ymY77G/BHDcATmjndsUtdXJcQLPIm9mzyq7k8yutAmB1zzPBGCpQ0wl0FOsQ8BtGI3y/Xe5ZK1m/Kvi45wGrgXVJ8ufHMX1vP7EdGfzpPJiF3mv8vQFy7ywYJJ5lKM0PoT4Dn7ymS0EcBrX6B+1uNJ1BrZLqD/AEzN9g6t4Huh70McQSPnAKeY1Zn7Rtvay2IClPI6crUf8MLZNF+RTlISwunEQhPKFAuTbhhcEXZONZEAZfvOkToekimVm4NM3JMzXClQIDAQAB",
   "name": "__MSG_extName__",
   "short_name": "__MSG_extShortName__",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "__MSG_extDescription__",
   "default_locale": "zh_CN",
   "author": "ex-dev",
