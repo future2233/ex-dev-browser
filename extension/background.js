@@ -67,6 +67,8 @@ let heartbeatTimer = null;
 let reconnectAttempts = 0;
 let actionLogs = [];
 let workerWindowId = null;
+const pendingBridgeRequests = new Map();
+let bridgeReqSeq = 0;
 
 // Passive chrome.webRequest & chrome.webNavigation per-tab buffers (no debugger permission required)
 const webRequestsByTab = new Map();
@@ -984,8 +986,39 @@ function clearTimers() {
   }
 }
 
+function rejectPendingBridgeRequests(reason) {
+  for (const [id, entry] of pendingBridgeRequests.entries()) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error(reason));
+    pendingBridgeRequests.delete(id);
+  }
+}
+
+function requestBridge(op, payload = {}, timeoutMs = 60000) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error('Bridge WebSocket is not connected'));
+  }
+  bridgeReqSeq += 1;
+  const id = `breq_${Date.now()}_${bridgeReqSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingBridgeRequests.delete(id);
+      reject(new Error(`Bridge request "${op}" timed out after ${timeoutMs}ms`));
+    }, Math.max(2000, timeoutMs));
+    pendingBridgeRequests.set(id, { resolve, reject, timer });
+    try {
+      sendWs({ type: 'bridge_request', id, op, payload });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingBridgeRequests.delete(id);
+      reject(err);
+    }
+  });
+}
+
 function disconnectSocket() {
   clearTimers();
+  rejectPendingBridgeRequests('Bridge WebSocket disconnected');
   if (ws) {
     try {
       ws.onopen = null;
@@ -1087,6 +1120,18 @@ async function connect() {
     if (msg.type === 'pong' || msg.type === 'hello_ack') {
       return;
     }
+    if (msg.type === 'bridge_response' && msg.id) {
+      const pending = pendingBridgeRequests.get(msg.id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      pendingBridgeRequests.delete(msg.id);
+      if (msg.ok) {
+        pending.resolve(msg.result);
+      } else {
+        pending.reject(new Error(msg.error?.message || msg.error || 'Bridge request failed'));
+      }
+      return;
+    }
     if (msg.type === 'ping') {
       sendWs({ type: 'pong', ts: Date.now() });
       return;
@@ -1144,6 +1189,7 @@ async function connect() {
     clearTimers();
     ws = null;
     connectionState = 'disconnected';
+    rejectPendingBridgeRequests(ev.reason || 'Bridge WebSocket closed');
     if (ev.reason) {
       lastError = ev.reason;
     }
@@ -1984,6 +2030,17 @@ async function handleTargetedAction(tab, action, params) {
   let frameId = typeof params.frameId === 'number'
     ? params.frameId
     : (parsedRef ? parsedRef.frameId : (parsedTargetRef ? parsedTargetRef.frameId : 0));
+  let resolvedFrameUrl = frameId === 0 ? (tab.url || '') : '';
+
+  if (typeof params.frameId !== 'number' && !parsedRef && !parsedTargetRef && params.frameUrlContains) {
+    const frames = await getTabFrames(tab.id, 20);
+    const needle = String(params.frameUrlContains).toLowerCase();
+    const matchedFrame = frames.find((f) => String(f.url || '').toLowerCase().includes(needle));
+    if (matchedFrame) {
+      frameId = matchedFrame.frameId;
+      resolvedFrameUrl = matchedFrame.url || '';
+    }
+  }
 
   const normalizedParams = { ...params };
   if (parsedRef) normalizedParams.ref = parsedRef.localRef;
@@ -1991,11 +2048,20 @@ async function handleTargetedAction(tab, action, params) {
 
   const resp = await sendToFrame(tab.id, frameId, action, normalizedParams);
   if (resp && resp.ok) {
-    return {
+    if (frameId > 0 && !resolvedFrameUrl) {
+      try {
+        const frames = await getTabFrames(tab.id, 20);
+        resolvedFrameUrl = frames.find((f) => f.frameId === frameId)?.url || '';
+      } catch { /* ignore */ }
+    }
+    const out = {
       tabId: tab.id,
       frameId,
+      tabUrl: tab.url || '',
       ...prefixFrameRefs(resp.data, frameId)
     };
+    if (frameId > 0 && resolvedFrameUrl) out.frameUrl = resolvedFrameUrl;
+    return out;
   }
 
   // Auto-fallback across child iframes when selector/xpath/text target wasn't found in main frame
@@ -2003,6 +2069,7 @@ async function handleTargetedAction(tab, action, params) {
     resp?.code === 'NOT_FOUND'
     && typeof params.frameId !== 'number'
     && !parsedRef
+    && !params.frameUrlContains
     && params.allFrames !== false;
 
   if (canProbeSubframes) {
@@ -2012,11 +2079,14 @@ async function handleTargetedAction(tab, action, params) {
       try {
         const subResp = await sendToFrame(tab.id, frame.frameId, action, normalizedParams);
         if (subResp && subResp.ok) {
-          return {
+          const out = {
             tabId: tab.id,
             frameId: frame.frameId,
+            tabUrl: tab.url || '',
             ...prefixFrameRefs(subResp.data, frame.frameId)
           };
+          if (frame.frameId > 0 && frame.url) out.frameUrl = frame.url;
+          return out;
         }
       } catch {
         // continue searching frames
@@ -2340,6 +2410,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.cmd === 'clear_logs') {
       actionLogs = [];
       sendResponse({ ok: true });
+      return;
+    }
+    if (message.cmd === 'bridge_api') {
+      try {
+        const timeoutMs = typeof message.timeoutMs === 'number' ? message.timeoutMs : 120000;
+        const result = await requestBridge(message.op, message.payload || {}, timeoutMs);
+        sendResponse({ ok: true, result });
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
     }
   })();
   return true;

@@ -4,11 +4,13 @@ import { createBridgeServer, DEFAULT_HOST, DEFAULT_PORT } from './bridge.mjs';
 const host = process.env.EX_DEV_HOST || DEFAULT_HOST;
 const port = Number(process.env.EX_DEV_PORT) || DEFAULT_PORT;
 const token = process.env.EX_DEV_TOKEN || '';
+const scriptsDir = process.env.EX_DEV_SCRIPTS_DIR || undefined;
 
 const bridge = createBridgeServer({
   host,
   port,
   token,
+  scriptsDir,
   logger: (msg) => console.log(msg)
 });
 

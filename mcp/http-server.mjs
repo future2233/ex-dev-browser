@@ -190,7 +190,8 @@ function parseArgs(argv) {
     host: process.env.EX_DEV_HOST || DEFAULT_HOST,
     port: Number(process.env.EX_DEV_PORT) || DEFAULT_PORT,
     mcpPort: Number(process.env.EX_DEV_MCP_PORT) || DEFAULT_MCP_HTTP_PORT,
-    token: process.env.EX_DEV_TOKEN || ''
+    token: process.env.EX_DEV_TOKEN || '',
+    scriptsDir: process.env.EX_DEV_SCRIPTS_DIR || undefined
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -202,6 +203,8 @@ function parseArgs(argv) {
     else if (arg.startsWith('--host=')) out.host = arg.slice('--host='.length);
     else if (arg === '--token' && argv[i + 1]) out.token = argv[++i];
     else if (arg.startsWith('--token=')) out.token = arg.slice('--token='.length);
+    else if (arg === '--scripts-dir' && argv[i + 1]) out.scriptsDir = argv[++i];
+    else if (arg.startsWith('--scripts-dir=')) out.scriptsDir = arg.slice('--scripts-dir='.length);
   }
   return out;
 }
@@ -214,6 +217,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     host: opts.host,
     port: opts.port,
     token: opts.token,
+    scriptsDir: opts.scriptsDir,
     logger: log
   });
 

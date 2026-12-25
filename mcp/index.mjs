@@ -8,7 +8,8 @@ function parseArgs(argv) {
   const out = {
     host: process.env.EX_DEV_HOST || DEFAULT_HOST,
     port: Number(process.env.EX_DEV_PORT) || DEFAULT_PORT,
-    token: process.env.EX_DEV_TOKEN || ''
+    token: process.env.EX_DEV_TOKEN || '',
+    scriptsDir: process.env.EX_DEV_SCRIPTS_DIR || undefined
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -24,6 +25,10 @@ function parseArgs(argv) {
       out.token = argv[++i];
     } else if (arg.startsWith('--token=')) {
       out.token = arg.slice('--token='.length);
+    } else if (arg === '--scripts-dir' && argv[i + 1]) {
+      out.scriptsDir = argv[++i];
+    } else if (arg.startsWith('--scripts-dir=')) {
+      out.scriptsDir = arg.slice('--scripts-dir='.length);
     }
   }
   return out;
@@ -37,6 +42,7 @@ async function main() {
     host: opts.host,
     port: opts.port,
     token: opts.token,
+    scriptsDir: opts.scriptsDir,
     logger: log
   });
 

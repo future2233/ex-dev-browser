@@ -1,6 +1,6 @@
-# Ex-Dev Browser 23 MCP Tools & HTTP `/rpc` Quick Reference
+# Ex-Dev Browser 27 MCP Tools & HTTP `/rpc` `/scripts` Quick Reference
 
-## 1. All 23 MCP Tools (`ex-dev-browser`)
+## 1. All 27 MCP Tools (`ex-dev-browser`)
 
 > **Dynamic `timeoutMs`**: All tools (except `browser_status`) accept an optional `timeoutMs` (`1000`–`300000` ms; default `30000` ms for standard RPCs, `15000` ms for navigation/screenshot, `10000` ms for `browser_wait`, `4000` ms per level up to `120000` ms for `browser_select`) so agents can dynamically widen timeouts on slow/laggy pages. Default RPC timeout can also be overridden globally via `EX_DEV_RPC_TIMEOUT_MS`.
 
@@ -29,6 +29,10 @@
 | | `browser_drag` | `drag` | `sourceRef`/`sourceSelector`/`fromX,fromY` + `targetRef`/`targetSelector`/`toX,toY`, `steps` |
 | | `browser_upload_file` | `upload_file` | target + `filePaths` (MCP reads local files and sends base64 payload to extension) |
 | | `browser_wait` | `wait` | `tabId`, `selector`, `state`, `text`, `exact`, `urlContains`, `urlRegex`, `domStableMs`, `ms`, `timeoutMs` |
+| **Scripts & Replay** | `browser_script_record` | `GET /trace` / `POST /trace/*` | `operation` (`start`/`stop`/`status`/`get_trace`/`clear`), `tabId`, `source`, `onlyOk`, `limit` |
+| | `browser_script_save` | `POST /scripts` | `id`, `name`, `fromTrace` (`true` auto-compiles trace with durable `locators` & password redaction), `parameterize`, `steps`, `inputs`, `allowedOrigins` |
+| | `browser_script_run` | `POST /scripts/:id/run` | `scriptId` or inline `script`, `inputs`, `tabId`, `openNewTab`, `backgroundWindow`, `confirmed`, `startStepIndex`, `dryRun` |
+| | `browser_script_manage` | `GET/DELETE /scripts*` | `operation` (`list`/`get`/`delete`/`export`), `scriptId`, `format` (`mjs`/`py`/`json`), `savePath` |
 
 ## 2. Three Harness Integration Transports
 

@@ -49,3 +49,25 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:19366/rpc" `
   -ContentType "application/json" `
   -Body '{"action":"list_tabs","params":{}}'
 ```
+
+## 方式 C：复用已保存的动作脚本（零 LLM 秒级回放）
+
+Bridge 内置持久化剧本存储（默认 `~/.ex-dev/scripts`，可通过 `EX_DEV_SCRIPTS_DIR` 自定义）与自动轨迹录制，支持直接经 HTTP 触发或导出为独立 `.mjs`/`.py` 脚本：
+
+```bash
+# 列出已保存脚本
+curl http://127.0.0.1:19366/scripts
+
+# 直接回放指定脚本（传参 + 拿提取结果）
+curl -X POST http://127.0.0.1:19366/scripts/my-workflow/run \
+  -H "Content-Type: application/json" \
+  -d '{"inputs":{"keyword":"playwright"},"openNewTab":true}'
+
+# 将刚探索录制好的动作轨迹编译保存为脚本
+curl -X POST http://127.0.0.1:19366/scripts \
+  -H "Content-Type: application/json" \
+  -d '{"fromTrace":true,"id":"my-workflow","name":"业务查询剧本","parameterize":{"playwright":"keyword"}}'
+
+# 导出为零依赖 Node (.mjs) 或 Python (.py) 独立脚本
+curl "http://127.0.0.1:19366/scripts/my-workflow/export?format=mjs"
+```

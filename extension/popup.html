@@ -33,6 +33,24 @@
       </div>
     </section>
 
+    <section class="card">
+      <div class="section-header">
+        <span class="scripts-title">
+          快捷脚本
+          <span id="recordBadge" class="badge hidden">录制中</span>
+        </span>
+        <div class="header-tools">
+          <button id="recordToggleBtn" class="link-btn">开始录制</button>
+          <button id="refreshScriptsBtn" class="link-btn">刷新</button>
+        </div>
+      </div>
+      <ul id="scriptsList" class="scripts">
+        <li class="empty">连接本地 Bridge 后加载脚本</li>
+      </ul>
+      <div id="scriptInputsBox" class="script-inputs hidden"></div>
+      <p id="scriptFeedback" class="feedback"></p>
+    </section>
+
     <details class="card advanced">
       <summary>高级连接设置（默认自动配对，一般无需修改）</summary>
       <div class="advanced-body">

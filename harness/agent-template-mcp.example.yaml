@@ -34,3 +34,7 @@ servers:
       - browser_storage
       - browser_console
       - browser_network
+      - browser_script_record
+      - browser_script_save
+      - browser_script_run
+      - browser_script_manage

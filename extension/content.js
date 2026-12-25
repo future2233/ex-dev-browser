@@ -358,6 +358,332 @@
       return false;
     }
 
+    function escapeCssAttrValue(str) {
+      return String(str || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, ' ');
+    }
+
+    function escapeCssIdent(str) {
+      if (win.CSS && typeof win.CSS.escape === 'function') {
+        return win.CSS.escape(str);
+      }
+      return String(str || '').replace(/([^\w-])/g, '\\$1');
+    }
+
+    function isLikelyDynamicId(id) {
+      if (!id || typeof id !== 'string') return true;
+      if (id.length > 64) return true;
+      if (/^:r[0-9a-z]+:$/i.test(id)) return true; // React useId
+      if (/^(el-id|ant-|rc_select_|mui-|headlessui-|radix-|downshift-|ember|react-select-)\d/i.test(id)) return true;
+      if (/^\d+$/.test(id)) return true;
+      if (/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id)) return true; // UUID
+      if (/\d{5,}/.test(id)) return true; // long numeric nonce
+      return false;
+    }
+
+    function isStableClassName(cls) {
+      if (!cls || cls.length > 48) return false;
+      if (/^(active|open|show|focus|focused|hover|hovered|selected|checked|disabled|loading|visible|hidden|is-|has-|ng-dirty|ng-touched|ng-valid|ng-invalid|ng-pristine|ng-untouched)/i.test(cls)) {
+        return false;
+      }
+      if (/^(css|sc|jss|makeStyles|emotion|styled)-[a-z0-9_-]{4,}$/i.test(cls)) return false;
+      if (/^_[a-z0-9]{5,}$/i.test(cls)) return false;
+      if (/[\[\]:\/!]/.test(cls)) return false; // Tailwind arbitrary/variant classes
+      if (/[a-f0-9]{7,}/i.test(cls) && !/^[a-z-]+$/i.test(cls)) return false;
+      return /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(cls);
+    }
+
+    function isSensitiveInput(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = el.tagName ? el.tagName.toUpperCase() : '';
+      if (tag === 'INPUT') {
+        const type = (el.type || '').toLowerCase();
+        if (type === 'password') return true;
+      }
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      if (/\b(current-password|new-password|one-time-code|cc-number|cc-csc)\b/.test(ac)) return true;
+      const hint = `${el.id || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+      if (/(^|[_\-\s])(password|passwd|pwd|passcode|secret|cvv|pin)($|[_\-\s])/.test(hint)) return true;
+      return false;
+    }
+
+    function matchesUniquelyInRoot(selector, el, rootNode) {
+      if (!selector || !el || !rootNode || typeof rootNode.querySelectorAll !== 'function') return false;
+      try {
+        const hits = rootNode.querySelectorAll(selector);
+        return hits.length === 1 && hits[0] === el;
+      } catch {
+        return false;
+      }
+    }
+
+    function buildSingleRootCssSelector(el, rootNode) {
+      if (!el || el.nodeType !== 1) return '';
+      const tag = el.tagName.toLowerCase();
+
+      // 1. Stable unique ID
+      if (el.id && !isLikelyDynamicId(el.id)) {
+        const idSel = `#${escapeCssIdent(el.id)}`;
+        if (matchesUniquelyInRoot(idSel, el, rootNode)) return idSel;
+      }
+
+      // 2. High-signal stable attributes
+      const stableAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'name', 'aria-label', 'placeholder', 'title'];
+      for (const attr of stableAttrs) {
+        const val = el.getAttribute(attr);
+        if (!val || val.length > 80) continue;
+        const sel = `${tag}[${attr}="${escapeCssAttrValue(val)}"]`;
+        if (matchesUniquelyInRoot(sel, el, rootNode)) return sel;
+      }
+
+      if (tag === 'a') {
+        const rawHref = el.getAttribute('href');
+        if (rawHref && rawHref.length > 1 && rawHref.length <= 120 && !/^javascript:/i.test(rawHref)) {
+          const sel = `a[href="${escapeCssAttrValue(rawHref)}"]`;
+          if (matchesUniquelyInRoot(sel, el, rootNode)) return sel;
+        }
+      }
+
+      if (tag === 'input') {
+        const t = (el.type || 'text').toLowerCase();
+        const name = el.getAttribute('name');
+        if (name) {
+          const sel = `input[type="${escapeCssAttrValue(t)}"][name="${escapeCssAttrValue(name)}"]`;
+          if (matchesUniquelyInRoot(sel, el, rootNode)) return sel;
+        }
+      }
+
+      // 3. Stable class combo
+      const stableClasses = typeof el.className === 'string'
+        ? el.className.trim().split(/\s+/).filter(isStableClassName).slice(0, 3)
+        : [];
+      if (stableClasses.length > 0) {
+        const clsSel = `${tag}.${stableClasses.map(escapeCssIdent).join('.')}`;
+        if (matchesUniquelyInRoot(clsSel, el, rootNode)) return clsSel;
+      }
+
+      // 4. Concise ancestor-anchored CSS path (up to 5 levels)
+      const segments = [];
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 5) {
+        const cTag = cur.tagName.toLowerCase();
+        if (cur !== el && cur.id && !isLikelyDynamicId(cur.id)) {
+          const anchor = `#${escapeCssIdent(cur.id)}`;
+          if (matchesUniquelyInRoot(anchor, cur, rootNode)) {
+            segments.unshift(anchor);
+            const candidate = segments.join(' > ');
+            if (matchesUniquelyInRoot(candidate, el, rootNode)) return candidate;
+            break;
+          }
+        }
+        const testId = cur.getAttribute('data-testid') || cur.getAttribute('data-test');
+        if (cur !== el && testId && testId.length <= 60) {
+          const anchor = `${cTag}[data-testid="${escapeCssAttrValue(testId)}"]`;
+          if (matchesUniquelyInRoot(anchor, cur, rootNode)) {
+            segments.unshift(anchor);
+            const candidate = segments.join(' > ');
+            if (matchesUniquelyInRoot(candidate, el, rootNode)) return candidate;
+            break;
+          }
+        }
+
+        let seg = cTag;
+        const cName = cur.getAttribute('name');
+        const cRole = cur.getAttribute('role');
+        if (cName && cName.length <= 60) {
+          seg += `[name="${escapeCssAttrValue(cName)}"]`;
+        } else if (cRole && ['dialog', 'main', 'navigation', 'form', 'tablist', 'listbox'].includes(cRole)) {
+          seg += `[role="${escapeCssAttrValue(cRole)}"]`;
+        } else {
+          const cls = typeof cur.className === 'string'
+            ? cur.className.trim().split(/\s+/).filter(isStableClassName).slice(0, 2)
+            : [];
+          if (cls.length > 0) {
+            seg += `.${cls.map(escapeCssIdent).join('.')}`;
+          }
+        }
+
+        const parent = cur.parentElement;
+        if (parent) {
+          const sameTagSiblings = Array.from(parent.children).filter((s) => s.tagName === cur.tagName);
+          if (sameTagSiblings.length > 1) {
+            const idx = sameTagSiblings.indexOf(cur) + 1;
+            seg += `:nth-of-type(${idx})`;
+          }
+        }
+        segments.unshift(seg);
+
+        const candidate = segments.join(' > ');
+        if (matchesUniquelyInRoot(candidate, el, rootNode)) return candidate;
+
+        if (cTag === 'body' || cTag === 'html') break;
+        cur = parent;
+        depth += 1;
+      }
+
+      return segments.join(' > ');
+    }
+
+    function buildUniqueCssSelector(el) {
+      if (!el || el.nodeType !== 1) return '';
+      const chain = [];
+      let cur = el;
+      let guard = 0;
+      while (cur && guard < 10) {
+        const root = cur.getRootNode ? cur.getRootNode() : doc;
+        const seg = buildSingleRootCssSelector(cur, root && typeof root.querySelectorAll === 'function' ? root : doc);
+        if (!seg) break;
+        chain.unshift(seg);
+        if (root && root.host) {
+          cur = root.host;
+          guard += 1;
+        } else {
+          break;
+        }
+      }
+      return chain.join(' >>> ');
+    }
+
+    function quoteXPathLiteral(str) {
+      const s = String(str || '');
+      if (!s.includes('"')) return `"${s}"`;
+      if (!s.includes("'")) return `'${s}'`;
+      const parts = s.split('"').map((p) => `"${p}"`);
+      return `concat(${parts.join(', \'"\', ')})`;
+    }
+
+    function buildRelativeXPath(el) {
+      if (!el || el.nodeType !== 1 || isInShadowDom(el)) return '';
+      const tag = el.tagName.toLowerCase();
+      if (el.id && !isLikelyDynamicId(el.id)) {
+        const xp = `//*[@id=${quoteXPathLiteral(el.id)}]`;
+        if (queryXPath(xp, doc).length === 1) return xp;
+      }
+      for (const attr of ['data-testid', 'data-test', 'name', 'aria-label', 'placeholder']) {
+        const val = el.getAttribute(attr);
+        if (!val || val.length > 80) continue;
+        const xp = `//${tag}[@${attr}=${quoteXPathLiteral(val)}]`;
+        try {
+          const hits = queryXPath(xp, doc);
+          if (hits.length === 1 && hits[0] === el) return xp;
+        } catch { /* ignore */ }
+      }
+      const parts = [];
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 6) {
+        const cTag = cur.tagName.toLowerCase();
+        if (cur !== el && cur.id && !isLikelyDynamicId(cur.id)) {
+          parts.unshift(`//*[@id=${quoteXPathLiteral(cur.id)}]`);
+          return parts.join('/');
+        }
+        const parent = cur.parentElement;
+        if (!parent || cTag === 'body' || cTag === 'html') {
+          parts.unshift(`//${cTag}`);
+          break;
+        }
+        const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+        const pos = sameTag.length > 1 ? `[${sameTag.indexOf(cur) + 1}]` : '';
+        parts.unshift(`${cTag}${pos}`);
+        cur = parent;
+        depth += 1;
+      }
+      if (parts.length === 0) return '';
+      return parts[0].startsWith('//') ? parts.join('/') : `//${parts.join('/')}`;
+    }
+
+    function buildStableLocators(el) {
+      if (!el || el.nodeType !== 1) return { locators: [], sensitive: false };
+      const locators = [];
+      const seenKey = new Set();
+      const add = (loc) => {
+        if (!loc || typeof loc !== 'object') return;
+        const k = JSON.stringify(loc);
+        if (seenKey.has(k)) return;
+        seenKey.add(k);
+        locators.push(loc);
+      };
+
+      const cssSel = buildUniqueCssSelector(el);
+      if (cssSel) {
+        try {
+          const hits = deepQuerySelectorAll(cssSel, doc, true);
+          const visHits = hits.filter((e) => isElementVisible(e));
+          const pool = visHits.length > 0 ? visHits : hits;
+          const idx = pool.indexOf(el);
+          if (idx === 0) {
+            add({ selector: cssSel });
+          } else if (idx > 0 && idx < 10) {
+            add({ selector: cssSel, index: idx });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const tag = el.tagName.toLowerCase();
+      const role = getEffectiveRole(el);
+      const name = getAccessibleName(el);
+      if (name && name.length >= 1 && name.length <= 80) {
+        try {
+          const textMatches = findByText(name, {
+            exact: true,
+            role,
+            tag,
+            visibleOnly: true,
+            pierceShadow: true
+          });
+          const idx = textMatches.indexOf(el);
+          if (idx === 0) {
+            add({ text: name, exact: true, role, tag });
+          } else if (idx > 0 && idx < 5) {
+            add({ text: name, exact: true, role, tag, index: idx });
+          } else if (textMatches.length === 0) {
+            // Try without tag filter (e.g. wrapper/label association)
+            const loose = findByText(name, { exact: true, role, visibleOnly: true, pierceShadow: true });
+            const lIdx = loose.indexOf(el);
+            if (lIdx === 0) {
+              add({ text: name, exact: true, role });
+            } else if (lIdx > 0 && lIdx < 5) {
+              add({ text: name, exact: true, role, index: lIdx });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const xp = buildRelativeXPath(el);
+      if (xp) {
+        try {
+          const xpHits = queryXPath(xp, doc);
+          const visHits = xpHits.filter((e) => isElementVisible(e));
+          const pool = visHits.length > 0 ? visHits : xpHits;
+          const idx = pool.indexOf(el);
+          if (idx === 0) {
+            add({ xpath: xp });
+          } else if (idx > 0 && idx < 10) {
+            add({ xpath: xp, index: idx });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      return {
+        locators: locators.slice(0, 4),
+        sensitive: isSensitiveInput(el)
+      };
+    }
+
+    function describeActionTarget(el, includeRect = false) {
+      const info = describeElement(el, includeRect);
+      const { locators, sensitive } = buildStableLocators(el);
+      if (locators.length > 0) info.locators = locators;
+      if (sensitive) info.sensitive = true;
+      return info;
+    }
+
     function buildSelectorHint(el) {
       if (!el || el.nodeType !== 1) return '';
       if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) {
@@ -654,14 +980,28 @@
 
     function extractTables(rootEl, maxRows = 200) {
       const tables = [];
+      const tableEls = [];
+      if (rootEl && rootEl.nodeType === 1 && rootEl.tagName?.toUpperCase() === 'TABLE') {
+        tableEls.push(rootEl);
+      }
       for (const t of deepQuerySelectorAll('table', rootEl, true)) {
+        if (!tableEls.includes(t)) tableEls.push(t);
+      }
+      for (const t of tableEls) {
         if (!isElementVisible(t)) continue;
         const parsed = parseHtmlTable(t, maxRows);
         if (parsed.headers.length > 0 || parsed.rows.length > 0) {
           tables.push(parsed);
         }
       }
-      for (const grid of deepQuerySelectorAll('[role="table"], [role="grid"]', rootEl, true)) {
+      const gridEls = [];
+      if (rootEl && rootEl.nodeType === 1 && ['table', 'grid'].includes((rootEl.getAttribute?.('role') || '').toLowerCase())) {
+        gridEls.push(rootEl);
+      }
+      for (const g of deepQuerySelectorAll('[role="table"], [role="grid"]', rootEl, true)) {
+        if (!gridEls.includes(g)) gridEls.push(g);
+      }
+      for (const grid of gridEls) {
         if (grid.tagName.toUpperCase() === 'TABLE' || !isElementVisible(grid)) continue;
         const headers = Array.from(grid.querySelectorAll('[role="columnheader"]')).map((c) => normalizeText(c.textContent));
         const rowEls = Array.from(grid.querySelectorAll('[role="row"]'));
@@ -971,6 +1311,8 @@
 
     function resolveTarget(params = {}, prefix = '') {
       const key = (name) => prefix ? `${prefix}${name[0].toUpperCase()}${name.slice(1)}` : name;
+      const locatorsKey = prefix ? `${prefix}Locators` : 'locators';
+      const candidateLocators = Array.isArray(params[locatorsKey]) ? params[locatorsKey] : null;
       const ref = params[key('ref')];
       const selector = params[key('selector')];
       const xpath = params[key('xpath')];
@@ -978,6 +1320,28 @@
       const index = Number(params[key('index')]) || 0;
       const visibleOnly = params.visibleOnly !== false;
       const pierceShadow = params.pierceShadow !== false;
+
+      if (candidateLocators && candidateLocators.length > 0 && !ref && !selector && !xpath && !text) {
+        const errors = [];
+        for (const loc of candidateLocators) {
+          if (!loc || typeof loc !== 'object') continue;
+          const merged = {
+            visibleOnly,
+            pierceShadow,
+            ...loc
+          };
+          const attempt = resolveTarget(merged, '');
+          if (attempt.ok) {
+            return { ...attempt, matchedLocator: loc };
+          }
+          if (attempt.error) errors.push(attempt.error);
+        }
+        return {
+          ok: false,
+          code: 'NOT_FOUND',
+          error: `None of ${candidateLocators.length} locators matched (${errors.slice(0, 3).join('; ')})`
+        };
+      }
 
       if (ref) {
         const el = getElementByRef(ref);
@@ -1216,11 +1580,12 @@
       const data = {
         clicked: true,
         point: pt,
-        target: describeElement(resolved.element, false),
+        target: describeActionTarget(resolved.element, false),
         urlChanged: currentUrl !== beforeUrl,
         currentUrl,
         newOverlays
       };
+      if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
       if (params._returnBeforeState) {
         data._beforeUrl = beforeUrl;
         data._beforeOverlayRefs = beforeOverlayRefs;
@@ -1365,15 +1730,15 @@
         el.blur();
       }
 
-      return {
-        ok: true,
-        data: {
-          filled: true,
-          mode,
-          target: describeElement(el, false),
-          value: getElementValue(el)
-        }
+      const data = {
+        filled: true,
+        mode,
+        target: describeActionTarget(el, false),
+        value: getElementValue(el),
+        currentUrl: win.location?.href || ''
       };
+      if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
+      return { ok: true, data };
     }
 
     function findDropdownOptionInDOM(optionText, exact, preferredContainers = []) {
@@ -1484,16 +1849,16 @@
         nativeSelect.dispatchEvent(new EventCtor('input', { bubbles: true }));
         nativeSelect.dispatchEvent(new EventCtor('change', { bubbles: true }));
 
-        return {
-          ok: true,
-          data: {
-            selected: true,
-            mode: 'native-select',
-            target: describeElement(nativeSelect, false),
-            selectedValues: matchedOptions.map((o) => o.value),
-            selectedLabels: matchedOptions.map((o) => normalizeText(o.textContent))
-          }
+        const data = {
+          selected: true,
+          mode: 'native-select',
+          target: describeActionTarget(nativeSelect, false),
+          selectedValues: matchedOptions.map((o) => o.value),
+          selectedLabels: matchedOptions.map((o) => normalizeText(o.textContent)),
+          currentUrl: win.location?.href || ''
         };
+        if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
+        return { ok: true, data };
       }
 
       // Path 2: Dynamic custom dropdown / combobox / cascader / popup-picker
@@ -1562,17 +1927,17 @@
         await sleep(120);
       }
 
-      return {
-        ok: true,
-        data: {
-          selected: true,
-          mode: 'dynamic-popup',
-          target: describeElement(el, false),
-          pickedSteps,
-          currentText: normalizeText(el.innerText || el.textContent || getElementValue(el)),
-          openOverlays: detectOverlays()
-        }
+      const data = {
+        selected: true,
+        mode: 'dynamic-popup',
+        target: describeActionTarget(el, false),
+        pickedSteps,
+        currentText: normalizeText(el.innerText || el.textContent || getElementValue(el)),
+        openOverlays: detectOverlays(),
+        currentUrl: win.location?.href || ''
       };
+      if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
+      return { ok: true, data };
     }
 
     async function check(params = {}) {
@@ -1597,14 +1962,14 @@
             el.dispatchEvent(new EventCtor('change', { bubbles: true }));
           }
         }
-        return {
-          ok: true,
-          data: {
-            changed: current !== Boolean(el.checked),
-            checked: Boolean(el.checked),
-            target: describeElement(el, false)
-          }
+        const data = {
+          changed: current !== Boolean(el.checked),
+          checked: Boolean(el.checked),
+          target: describeActionTarget(el, false),
+          currentUrl: win.location?.href || ''
         };
+        if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
+        return { ok: true, data };
       }
 
       // ARIA switch/checkbox/radio
@@ -1616,14 +1981,14 @@
       }
       const afterAria = el.getAttribute('aria-checked') === 'true'
         || /\b(is-checked|ant-switch-checked|ant-checkbox-checked)\b/.test(el.className || '');
-      return {
-        ok: true,
-        data: {
-          changed: currentAria !== afterAria,
-          checked: afterAria,
-          target: describeElement(el, false)
-        }
+      const data = {
+        changed: currentAria !== afterAria,
+        checked: afterAria,
+        target: describeActionTarget(el, false),
+        currentUrl: win.location?.href || ''
       };
+      if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
+      return { ok: true, data };
     }
 
     async function hover(params = {}) {
@@ -1652,9 +2017,11 @@
       const data = {
         hovered: true,
         point: pt,
-        target: describeElement(el, false),
-        newOverlays
+        target: describeActionTarget(el, false),
+        newOverlays,
+        currentUrl: win.location?.href || ''
       };
+      if (resolved.matchedLocator) data.matchedLocator = resolved.matchedLocator;
       if (params._returnBeforeState) {
         data._beforeOverlayRefs = beforeOverlayRefs;
       }
@@ -1666,10 +2033,14 @@
         return { ok: false, code: 'INVALID_PARAMS', error: 'pressKey requires key' };
       }
       let target = doc.activeElement || doc.body || doc.documentElement;
-      if (params.ref || params.selector || params.xpath || params.text) {
+      let explicitTarget = null;
+      let matchedLocator = null;
+      if (params.ref || params.selector || params.xpath || params.text || (Array.isArray(params.locators) && params.locators.length > 0)) {
         const resolved = resolveTarget(params);
         if (!resolved.ok) return resolved;
         target = resolved.element;
+        explicitTarget = target;
+        matchedLocator = resolved.matchedLocator || null;
         if (typeof target.focus === 'function') target.focus();
       }
 
@@ -1692,19 +2063,20 @@
       const waitAfterMs = typeof params.waitAfterMs === 'number' ? Math.min(15000, Math.max(0, params.waitAfterMs)) : 80;
       if (waitAfterMs > 0) await sleep(waitAfterMs);
 
-      return {
-        ok: true,
-        data: {
-          pressed: params.key,
-          modifiers: params.modifiers || {},
-          activeElementRef: doc.activeElement && doc.activeElement !== doc.body ? registerElement(doc.activeElement) : null
-        }
+      const data = {
+        pressed: params.key,
+        modifiers: params.modifiers || {},
+        activeElementRef: doc.activeElement && doc.activeElement !== doc.body ? registerElement(doc.activeElement) : null,
+        currentUrl: win.location?.href || ''
       };
+      if (explicitTarget) data.target = describeActionTarget(explicitTarget, false);
+      if (matchedLocator) data.matchedLocator = matchedLocator;
+      return { ok: true, data };
     }
 
     async function scroll(params = {}) {
       let container = null;
-      if (params.ref || params.selector || params.xpath || params.text) {
+      if (params.ref || params.selector || params.xpath || params.text || (Array.isArray(params.locators) && params.locators.length > 0)) {
         const resolved = resolveTarget(params);
         if (!resolved.ok) return resolved;
         if (params.intoView) {
@@ -1715,7 +2087,7 @@
             ok: true,
             data: {
               scrolledIntoView: true,
-              target: describeElement(resolved.element, true)
+              target: describeActionTarget(resolved.element, true)
             }
           };
         }
@@ -1786,7 +2158,12 @@
     }
 
     async function drag(params = {}) {
-      const sourceRes = resolveTarget(params, params.sourceRef || params.sourceSelector || params.sourceXpath || params.sourceText || typeof params.fromX === 'number' ? 'source' : '');
+      const hasSourcePrefix = Boolean(
+        params.sourceRef || params.sourceSelector || params.sourceXpath || params.sourceText
+        || (Array.isArray(params.sourceLocators) && params.sourceLocators.length > 0)
+        || typeof params.fromX === 'number'
+      );
+      const sourceRes = resolveTarget(params, hasSourcePrefix ? 'source' : '');
       if (!sourceRes.ok) return sourceRes;
 
       const targetRes = resolveTarget(params, 'target');
@@ -1851,8 +2228,9 @@
         ok: true,
         data: {
           dragged: true,
-          from: { ...fromPt, ref: registerElement(src) },
-          to: { ...toPt, ref: registerElement(dst) }
+          from: { ...fromPt, ref: registerElement(src), ...buildStableLocators(src) },
+          to: { ...toPt, ref: registerElement(dst), ...buildStableLocators(dst) },
+          currentUrl: win.location?.href || ''
         }
       };
     }
@@ -1910,7 +2288,8 @@
           uploaded: true,
           fileCount: el.files.length,
           fileNames: Array.from(el.files).map((f) => f.name),
-          target: describeElement(el, false)
+          target: describeActionTarget(el, false),
+          currentUrl: win.location?.href || ''
         }
       };
     }
@@ -2276,6 +2655,7 @@
       storage,
       queryPageHook,
       detectOverlays,
+      buildStableLocators,
       registerElement,
       getElementByRef
     };

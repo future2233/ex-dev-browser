@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,15 @@ const pageHookSource = fs.readFileSync(path.resolve(__dirname, '../extension/pag
 const PINNED_ID = loadDefaultPinnedExtensionId();
 
 function pickEphemeralPort() {
-  return 29000 + Math.floor(Math.random() * 15000);
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
 }
 
 function connectMockExtension(port, { origin, token, extensionId = PINNED_ID, handler } = {}) {
@@ -60,7 +69,7 @@ function connectMockExtension(port, { origin, token, extensionId = PINNED_ID, ha
 }
 
 test('Bridge enforces CSWSH Origin protection, token auth, and Leader/Follower proxy mode', async () => {
-  const port = pickEphemeralPort();
+  const port = await pickEphemeralPort();
   const token = 'local-secret-token';
   const bridge = createBridgeServer({ host: '127.0.0.1', port, token });
   await bridge.start();
@@ -124,7 +133,7 @@ test('Bridge enforces CSWSH Origin protection, token auth, and Leader/Follower p
 });
 
 test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', async () => {
-  const port = pickEphemeralPort();
+  const port = await pickEphemeralPort();
   const mcpEntry = path.resolve(__dirname, '../mcp/index.mjs');
 
   const transport = new StdioClientTransport({
@@ -141,14 +150,15 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
   try {
     const toolsList = await client.listTools();
     const names = new Set(toolsList.tools.map((t) => t.name));
-    assert.equal(names.size, 23);
+    assert.equal(names.size, 27);
     for (const expected of [
       'browser_status', 'browser_list_tabs', 'browser_open_tab', 'browser_activate_tab', 'browser_close_tab',
       'browser_navigate', 'browser_snapshot', 'browser_get_page_data', 'browser_query',
       'browser_click', 'browser_fill', 'browser_select', 'browser_check', 'browser_hover',
       'browser_press_key', 'browser_scroll', 'browser_drag', 'browser_upload_file',
       'browser_wait', 'browser_screenshot', 'browser_storage',
-      'browser_console', 'browser_network'
+      'browser_console', 'browser_network',
+      'browser_script_record', 'browser_script_save', 'browser_script_run', 'browser_script_manage'
     ]) {
       assert.ok(names.has(expected), `Missing MCP tool: ${expected}`);
     }
@@ -268,7 +278,7 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
 });
 
 test('Dynamic timeoutMs on browser_click / browser_fill overrides default 30s RPC timeout end-to-end', async () => {
-  const port = pickEphemeralPort();
+  const port = await pickEphemeralPort();
   const bridge = createBridgeServer({ host: '127.0.0.1', port });
   await bridge.start();
   let extWs = null;

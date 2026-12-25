@@ -402,9 +402,10 @@ export function registerBrowserTools(server, bridge) {
           base64: buf.toString('base64')
         });
       }
-      const { filePaths: _ignored, timeoutMs, ...rest } = args;
+      const { filePaths, timeoutMs, ...rest } = args;
       return okText(await bridge.call('upload_file', { ...rest, files }, {
-        timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : DEFAULT_RPC_TIMEOUT_MS
+        timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : DEFAULT_RPC_TIMEOUT_MS,
+        traceParams: { ...rest, filePaths }
       }));
     })
   );
@@ -528,5 +529,183 @@ export function registerBrowserTools(server, bridge) {
       timeoutMs: rpcTimeoutField
     },
     async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'network', args)))
+  );
+
+  // --- Reusable Action Scripts (Playbooks) & Trace Recording ---
+
+  server.tool(
+    'browser_script_record',
+    'Control or inspect the Bridge action trace recorder. Note: Bridge also passively buffers recent browser actions even before calling start, so you can inspect or compile recent actions at any time.',
+    {
+      operation: z.enum(['start', 'stop', 'status', 'get_trace', 'clear']).describe('Recording operation'),
+      tabId: z.number().int().optional().describe('Optional tabId filter when starting recording or reading trace'),
+      source: z.enum(['session', 'rolling']).optional().describe('Trace source for get_trace (default: session if non-empty, else rolling)'),
+      onlyOk: z.boolean().optional().describe('Only include successful actions in get_trace'),
+      limit: z.number().int().min(1).max(250).optional().describe('Max most-recent trace entries to return'),
+      all: z.boolean().optional().describe('For clear: clear both rolling buffer and active session (default true)')
+    },
+    async (args) => runTool(async () => {
+      switch (args.operation) {
+        case 'start':
+          return okText(await bridge.startTrace({ tabId: args.tabId }));
+        case 'stop':
+          return okText(await bridge.stopTrace());
+        case 'clear':
+          return okText(await bridge.clearTrace({ all: args.all }));
+        case 'get_trace':
+          return okText(await bridge.getTrace({
+            source: args.source,
+            tabId: args.tabId,
+            onlyOk: args.onlyOk,
+            limit: args.limit
+          }));
+        case 'status':
+        default: {
+          const trace = await bridge.getTrace({ limit: 1 });
+          return okText(trace.status);
+        }
+      }
+    })
+  );
+
+  const locatorSchema = z.object({
+    selector: z.string().optional(),
+    xpath: z.string().optional(),
+    text: z.string().optional(),
+    exact: z.boolean().optional(),
+    role: z.string().optional(),
+    tag: z.string().optional(),
+    index: z.number().int().min(0).optional(),
+    pierceShadow: z.boolean().optional(),
+    visibleOnly: z.boolean().optional(),
+    frameUrlContains: z.string().optional(),
+    x: z.number().optional(),
+    y: z.number().optional()
+  });
+
+  const scriptStepSchema = z.object({
+    id: z.string().optional(),
+    name: z.string().optional(),
+    action: z.string().describe('Action name (navigate, open_tab, click, fill, select, check, hover, press_key, scroll, drag, upload_file, wait, get_page_data, query, snapshot, screenshot, storage, console, network)'),
+    locators: z.array(locatorSchema).optional().describe('Ordered fallback locators (CSS / role+text / XPath) tried in priority order'),
+    sourceLocators: z.array(locatorSchema).optional().describe('Ordered source locators for drag'),
+    targetLocators: z.array(locatorSchema).optional().describe('Ordered target locators for drag'),
+    frameUrlContains: z.string().optional().describe('Stable iframe URL substring for child-frame steps'),
+    params: z.record(z.any()).optional().describe('Action parameters (supports {{var}} and {{outputs.key}} templates)'),
+    autoWaitMs: z.number().int().min(0).max(120000).optional().describe('Auto-wait polling timeout for target element (default 5000ms)'),
+    waitBefore: z.record(z.any()).optional().describe('Optional wait condition run before step'),
+    waitAfter: z.record(z.any()).optional().describe('Optional wait condition run after step (e.g. { domStableMs: 500 })'),
+    retries: z.number().int().min(0).max(5).optional(),
+    retryDelayMs: z.number().int().min(0).max(30000).optional(),
+    onError: z.enum(['stop', 'skip']).optional(),
+    confirm: z.boolean().optional().describe('Pause for human confirmation before running this step unless confirmed=true'),
+    saveAs: z.string().optional().describe('Save step output into outputs[saveAs]'),
+    extractPath: z.string().optional().describe('Optional dot-path into step result when saveAs is set, e.g. "tables.0.rows" or "text.content"'),
+    timeoutMs: z.number().int().min(1000).max(MAX_RPC_TIMEOUT_MS).optional()
+  });
+
+  server.tool(
+    'browser_script_save',
+    'Save or update a reusable browser action script (JSON Playbook) on disk. Either pass explicit steps OR set fromTrace=true to automatically compile the recorded exploration trace into a clean parameterized script (stripping volatile refs, deduplicating edits, redacting passwords, and attaching durable fallback locators).',
+    {
+      id: z.string().optional().describe('Unique script ID (letters/digits/._-, e.g. "customs-query")'),
+      name: z.string().optional().describe('Human-readable script title'),
+      description: z.string().optional().describe('What this script automates'),
+      fromTrace: z.boolean().optional().describe('Compile directly from recorded/rolling action trace instead of providing steps manually'),
+      source: z.enum(['session', 'rolling']).optional().describe('Trace source when fromTrace=true'),
+      tabId: z.number().int().optional().describe('Filter trace entries by tabId when fromTrace=true'),
+      lastN: z.number().int().min(1).max(250).optional().describe('Only compile last N trace entries when fromTrace=true'),
+      includeActions: z.array(z.string()).optional().describe('Explicit action allowlist when compiling from trace'),
+      includeObservations: z.boolean().optional().describe('Keep snapshot/query/console/network steps when compiling from trace (default false)'),
+      includeDataExtraction: z.boolean().optional().describe('Keep final get_page_data extraction step when compiling from trace (default true)'),
+      extractSaveAs: z.string().optional().describe('Output key name for auto-kept get_page_data step (default "pageData")'),
+      parameterize: z.record(z.union([
+        z.string(),
+        z.object({
+          name: z.string(),
+          type: z.enum(['string', 'number', 'boolean', 'array', 'object']).optional(),
+          required: z.boolean().optional(),
+          default: z.any().optional(),
+          description: z.string().optional(),
+          sensitive: z.boolean().optional()
+        })
+      ])).optional().describe('Map of literal values observed during trace -> input variable name or schema, e.g. {"playwright": "keyword"}'),
+      startUrl: z.string().optional().describe('Starting URL used when running with openNewTab=true'),
+      allowedOrigins: z.array(z.string()).optional().describe('Origin allowlist (supports exact origin or https://*.example.com); auto-derived when fromTrace=true'),
+      restrictOrigins: z.boolean().optional().describe('Set false to disable auto-derived allowedOrigins when fromTrace=true'),
+      inputs: z.record(z.any()).optional().describe('Input parameter schema map'),
+      defaults: z.object({
+        autoWaitMs: z.number().int().min(0).max(120000).optional(),
+        stepDelayMs: z.number().int().min(0).max(30000).optional(),
+        retries: z.number().int().min(0).max(5).optional(),
+        onError: z.enum(['stop', 'skip']).optional()
+      }).optional(),
+      tags: z.array(z.string()).optional(),
+      steps: z.array(scriptStepSchema).optional().describe('Ordered list of durable playbook steps (required when fromTrace is not true)')
+    },
+    async (args) => runTool(async () => okText(await bridge.saveScript(args)))
+  );
+
+  server.tool(
+    'browser_script_run',
+    'Fast-replay a saved script by scriptId (or an inline script) with zero LLM round-trips per step. Supports {{var}} inputs, automatic target auto-wait + multi-locator fallback, data extraction into outputs, confirmation guardrails, and returns a rich breakpointContext snapshot on failure for hybrid Agent self-healing.',
+    {
+      scriptId: z.string().optional().describe('Saved script ID to execute'),
+      script: z.object({
+        id: z.string().optional(),
+        name: z.string().optional(),
+        startUrl: z.string().optional(),
+        allowedOrigins: z.array(z.string()).optional(),
+        inputs: z.record(z.any()).optional(),
+        defaults: z.record(z.any()).optional(),
+        steps: z.array(scriptStepSchema).min(1)
+      }).optional().describe('Inline script definition (alternative to scriptId)'),
+      inputs: z.record(z.any()).optional().describe('Input parameter values substituted into {{var}} templates'),
+      tabId: z.number().int().optional().describe('Existing Chrome tabId to run on (omit to use active tab or openNewTab)'),
+      openNewTab: z.boolean().optional().describe('Open a fresh tab at startUrl before running (default false)'),
+      backgroundWindow: z.boolean().optional().describe('Run in unfocused background worker window when opening a tab (default false)'),
+      confirmed: z.boolean().optional().describe('Set true to authorize steps marked confirm=true'),
+      startStepIndex: z.number().int().min(0).optional().describe('Resume execution starting at this 0-based step index'),
+      stopAtStepIndex: z.number().int().min(0).optional().describe('Optional inclusive 0-based step index to stop at'),
+      dryRun: z.boolean().optional().describe('Validate inputs and preview rendered steps without executing browser actions'),
+      defaultAutoWaitMs: z.number().int().min(0).max(120000).optional().describe('Override default auto-wait timeout per targeted step')
+    },
+    async (args) => runTool(async () => okText(await bridge.runScript(args)))
+  );
+
+  server.tool(
+    'browser_script_manage',
+    'List, inspect, delete, or export saved browser scripts as standalone zero-dependency Node (.mjs) or Python (.py) scripts that invoke the local ex-dev bridge directly.',
+    {
+      operation: z.enum(['list', 'get', 'delete', 'export']).describe('Management operation'),
+      scriptId: z.string().optional().describe('Target script ID (required for get, delete, export)'),
+      format: z.enum(['mjs', 'py', 'json']).optional().describe('Export format for operation="export" (default mjs)'),
+      savePath: z.string().optional().describe('Optional local file path to write exported code to disk')
+    },
+    async (args) => runTool(async () => {
+      switch (args.operation) {
+        case 'list':
+          return okText(await bridge.listScripts());
+        case 'get':
+          if (!args.scriptId) throw new Error('scriptId is required for operation="get"');
+          return okText(await bridge.getScript(args.scriptId));
+        case 'delete':
+          if (!args.scriptId) throw new Error('scriptId is required for operation="delete"');
+          return okText(await bridge.deleteScript(args.scriptId));
+        case 'export': {
+          if (!args.scriptId) throw new Error('scriptId is required for operation="export"');
+          const exported = await bridge.exportScript(args.scriptId, args.format || 'mjs');
+          let savedTo = null;
+          if (args.savePath) {
+            await fs.mkdir(path.dirname(args.savePath), { recursive: true });
+            await fs.writeFile(args.savePath, exported.code, 'utf8');
+            savedTo = args.savePath;
+          }
+          return okText({ ...exported, savedTo });
+        }
+        default:
+          throw new Error(`Unsupported operation: ${args.operation}`);
+      }
+    })
   );
 }

@@ -69,7 +69,7 @@ function copyProductionNodeModules(rootDir, lockPath, dstMcpDir) {
 function buildDeployReadme({ version, extensionId }) {
   return `# Ex-Dev Bridge 一体化离线部署包（v${version}）
 
-本部署包整合了 **双版本浏览器扩展（奇安信可信浏览器 Chrome 80/90/102 MV2 + Google Chrome 116+ MV3）**、**离线自包含 MCP Server（23 个 \`browser_*\` 工具，内置全部生产依赖无需联网 \`npm install\`）**、**通用 Agent Harness Skill** 以及 **主流 Harness 配置模板**。
+本部署包整合了 **双版本浏览器扩展（奇安信可信浏览器 Chrome 80/90/102 MV2 + Google Chrome 116+ MV3）**、**离线自包含 MCP Server（27 个 \`browser_*\` 工具，含可复用动作脚本录制与快跑引擎，内置全部生产依赖无需联网 \`npm install\`）**、**通用 Agent Harness Skill** 以及 **主流 Harness 配置模板**。
 
 - **固定配对扩展 ID**：\`${extensionId}\`（MV2 与 MV3 共享同一公钥 ID，免配置自动配对）
 - **运行环境要求**：Node.js \`>= 20.0.0\`；浏览器为 **奇安信可信浏览器（Chrome 80/90/102 内核）** 或 **Google Chrome 116+**
@@ -94,12 +94,12 @@ ex-dev-deploy-v${version}/
 │   ├── index.mjs                               # MCP stdio 入口（Antigravity / Claude / Codex / Cursor）
 │   ├── http-server.mjs                         # MCP Streamable HTTP 入口（haiguan-agent-template 等 HTTP Harness）
 │   ├── standalone-bridge.mjs                   # 独立 HTTP /rpc 桥接入口（自定义脚本 / 非 MCP Harness）
-│   ├── bridge.mjs / tools.mjs / pinned-extension.json
+│   ├── bridge.mjs / tools.mjs / script-*.mjs / pinned-extension.json
 │   └── node_modules/                           # 离线生产依赖（零 dev 依赖）
 ├── skills/
 │   └── ex-dev-browser/
 │       ├── SKILL.md                            # 通用 Agent Harness Skill（AGY / Claude / Codex / Pi 通用）
-│       └── references/tools-quickref.md        # 23 个工具与 HTTP /rpc 速查表
+│       └── references/tools-quickref.md        # 27 个工具与 HTTP /rpc /scripts 速查表
 └── harness-configs/
     ├── mcp_config.antigravity.example.json     # Antigravity (AGY) 配置模板
     ├── mcp_config.generic-stdio.example.json   # Claude Code / Cursor / Codex 配置模板

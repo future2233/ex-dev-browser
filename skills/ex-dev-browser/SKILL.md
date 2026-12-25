@@ -11,7 +11,7 @@ description: >-
 
 Use `ex-dev-browser` to inspect and operate live tabs in the user's running browser (Google Chrome 116+ MV3 or QiAnXin可信浏览器 Chrome 80/90/102 MV2) through the local `127.0.0.1:19366` bridge, with zero `--remote-debugging-port` flags and zero `chrome.debugger` banners.
 
-Full parameter reference for all 23 tools and HTTP `/rpc` equivalents: [references/tools-quickref.md](./references/tools-quickref.md).
+Full parameter reference for all 27 tools and HTTP `/rpc` & `/scripts` equivalents: [references/tools-quickref.md](./references/tools-quickref.md).
 
 ## 1. Pre-flight & Connection Verification
 
@@ -76,7 +76,23 @@ Always locate targets by fresh `ref` from `browser_snapshot` / `browser_query`, 
 - Internal browser URLs (`chrome://`, `se://`, `qax://`, `360se://`, `chrome-extension://`, `edge://`, `devtools://`) cannot be scripted and are intentionally rejected.
 - If the user runs **both** Google Chrome and QiAnXin Browser simultaneously, the local bridge keeps one active extension WebSocket per port. Either pause the unused browser's extension toggle in its popup, or run a second bridge/MCP instance on another port (e.g., `--port 19368`) and match that port in the extension's options page.
 
-## 6. Safety & Human-in-the-Loop Discipline
+## 6. Reusable Action Scripts (Record Once, Fast-Replay Without LLM Assembly)
+
+When a multi-step browser workflow is worth repeating, save it as a declarative JSON Playbook so future runs execute in one tool call (or via HTTP / Popup UI / exported `.mjs`/`.py`) with zero per-step LLM round-trips:
+
+1. **Explore & Record**:
+   - Bridge passively buffers recent RPC calls (with durable fallback CSS/`role+text`/XPath `locators` captured automatically by `content.js`), OR call `browser_script_record({ operation: "start", tabId })` before exploring to isolate a clean session.
+2. **Compile & Save (`browser_script_save`)**:
+   - Call `browser_script_save({ fromTrace: true, id: "my-flow", name: "My Workflow", parameterize: { "demo-query": "keyword" } })` — automatically strips transient `ref`s, deduplicates consecutive edits, redacts password inputs into `{{password}}`, attaches durable fallback `locators`, and derives `allowedOrigins`.
+   - Or pass explicit `steps` directly for full control (`saveAs`, `extractPath`, `waitAfter`, `confirm: true`).
+3. **Fast Replay (`browser_script_run`)**:
+   - Execute with `browser_script_run({ scriptId: "my-flow", inputs: { keyword: "new-query" }, openNewTab: true })`.
+   - Built-in auto-wait + multi-locator fallback handles async SPA rendering automatically.
+   - **Hybrid self-healing**: if a step fails (UI change / unexpected popup), `browser_script_run` returns `failedStepIndex` and `breakpointContext` (current URL, overlays, compact snapshot) so you only need to heal from that step and update the script.
+4. **Manage & Export (`browser_script_manage`)**:
+   - `list` / `get` / `delete` / `export` (`format: "mjs"` or `"py"` to generate standalone local scripts).
+
+## 7. Safety & Human-in-the-Loop Discipline
 
 1. **Never bypass login, CAPTCHA, slider verification, or anti-bot gates**: pause immediately and ask the user to complete verification directly in their visible browser window.
 2. **Confirm before destructive or external write actions**: before submitting official forms, deleting records, sending messages/outreach, or changing production settings, summarize the intended changes and get explicit user approval unless already authorized.
