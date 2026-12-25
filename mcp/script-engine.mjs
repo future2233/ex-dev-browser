@@ -192,6 +192,176 @@ function buildRpcParamsForStep(step, renderedParams, renderedLocators, renderedS
   return rpcParams;
 }
 
+async function evaluateAssertOnce(bridge, params, outputs, activeTabId) {
+  const failures = [];
+  const checked = [];
+  const tabScope = typeof activeTabId === 'number' ? { tabId: activeTabId } : {};
+
+  // 1. Output-level assertions (in-memory, against prior saveAs outputs)
+  if (params.outputPath) {
+    const actual = getByPath(outputs, params.outputPath);
+    checked.push(`outputPath:${params.outputPath}`);
+    if (params.notEmpty) {
+      const empty = actual === undefined || actual === null || actual === ''
+        || (Array.isArray(actual) && actual.length === 0)
+        || (typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0);
+      if (empty) {
+        failures.push(`Expected outputs.${params.outputPath} to be non-empty, got ${JSON.stringify(actual)}`);
+      }
+    }
+    if (params.equals !== undefined) {
+      const eq = JSON.stringify(actual) === JSON.stringify(params.equals);
+      if (!eq) {
+        failures.push(`Expected outputs.${params.outputPath} === ${JSON.stringify(params.equals)}, got ${JSON.stringify(actual)}`);
+      }
+    }
+    if (params.contains !== undefined) {
+      const needle = String(params.contains);
+      const hay = typeof actual === 'string' ? actual : JSON.stringify(actual ?? '');
+      if (!hay.includes(needle)) {
+        failures.push(`Expected outputs.${params.outputPath} to contain ${JSON.stringify(needle)}, got ${hay.slice(0, 200)}`);
+      }
+    }
+    if (params.notContains !== undefined) {
+      const needle = String(params.notContains);
+      const hay = typeof actual === 'string' ? actual : JSON.stringify(actual ?? '');
+      if (hay.includes(needle)) {
+        failures.push(`Expected outputs.${params.outputPath} NOT to contain ${JSON.stringify(needle)}`);
+      }
+    }
+    if (typeof params.minLength === 'number') {
+      const len = Array.isArray(actual) || typeof actual === 'string' ? actual.length : -1;
+      if (len < params.minLength) {
+        failures.push(`Expected outputs.${params.outputPath} length >= ${params.minLength}, got ${len}`);
+      }
+    }
+    if (params.regex) {
+      const re = new RegExp(params.regex);
+      const hay = typeof actual === 'string' ? actual : JSON.stringify(actual ?? '');
+      if (!re.test(hay)) {
+        failures.push(`Expected outputs.${params.outputPath} to match /${params.regex}/, got ${hay.slice(0, 200)}`);
+      }
+    }
+  }
+
+  // 2. URL assertions
+  if (params.urlContains || params.urlRegex) {
+    const curUrl = await resolveCurrentTabUrl(bridge, activeTabId);
+    checked.push('url');
+    if (params.urlContains && !curUrl.includes(String(params.urlContains))) {
+      failures.push(`Expected URL to contain "${params.urlContains}", actual "${curUrl}"`);
+    }
+    if (params.urlRegex && !(new RegExp(params.urlRegex).test(curUrl))) {
+      failures.push(`Expected URL to match /${params.urlRegex}/, actual "${curUrl}"`);
+    }
+  }
+
+  // 3. Selector visibility / existence assertions
+  if (params.selectorVisible) {
+    checked.push(`selectorVisible:${params.selectorVisible}`);
+    const q = await bridge.call('query', { ...tabScope, selector: params.selectorVisible, visibleOnly: true, maxResults: 5 }, { timeoutMs: 10000, skipTrace: true });
+    const count = q?.matches?.length ?? q?.totalMatches ?? 0;
+    if (count === 0) {
+      failures.push(`Expected visible element matching "${params.selectorVisible}", found 0`);
+    }
+  }
+  if (params.selectorExists) {
+    checked.push(`selectorExists:${params.selectorExists}`);
+    const q = await bridge.call('query', { ...tabScope, selector: params.selectorExists, visibleOnly: false, maxResults: 5 }, { timeoutMs: 10000, skipTrace: true });
+    const count = q?.matches?.length ?? q?.totalMatches ?? 0;
+    if (count === 0) {
+      failures.push(`Expected element matching "${params.selectorExists}" to exist, found 0`);
+    }
+  }
+  if (params.selectorHidden) {
+    checked.push(`selectorHidden:${params.selectorHidden}`);
+    const q = await bridge.call('query', { ...tabScope, selector: params.selectorHidden, visibleOnly: true, maxResults: 5 }, { timeoutMs: 10000, skipTrace: true });
+    const count = q?.matches?.length ?? q?.totalMatches ?? 0;
+    if (count > 0) {
+      failures.push(`Expected "${params.selectorHidden}" to be hidden/absent, but found ${count} visible match(es)`);
+    }
+  }
+
+  // 4. Page text assertions (optionally scoped to params.selector)
+  if (params.textContains !== undefined || params.textNotContains !== undefined) {
+    checked.push('text');
+    const pageData = await bridge.call('get_page_data', {
+      ...tabScope,
+      ...(params.selector ? { selector: params.selector } : {}),
+      sections: ['text'],
+      maxChars: 50000
+    }, { timeoutMs: 15000, skipTrace: true });
+    const pageText = pageData?.text?.content || '';
+    const wants = Array.isArray(params.textContains)
+      ? params.textContains
+      : (params.textContains !== undefined ? [params.textContains] : []);
+    for (const w of wants) {
+      if (!pageText.includes(String(w))) {
+        failures.push(`Expected page text to contain "${w}"`);
+      }
+    }
+    const forbids = Array.isArray(params.textNotContains)
+      ? params.textNotContains
+      : (params.textNotContains !== undefined ? [params.textNotContains] : []);
+    for (const f of forbids) {
+      if (pageText.includes(String(f))) {
+        failures.push(`Expected page text NOT to contain "${f}"`);
+      }
+    }
+  }
+
+  // 5. Console log assertions
+  if (params.consoleContains !== undefined || params.consoleNotContains !== undefined) {
+    checked.push('console');
+    const con = await bridge.call('console', { ...tabScope, limit: 100 }, { timeoutMs: 10000, skipTrace: true });
+    const joined = (con?.entries || []).map((e) => `[${e.level}] ${e.text}`).join('\n');
+    if (params.consoleContains !== undefined && !joined.includes(String(params.consoleContains))) {
+      failures.push(`Expected console logs to contain "${params.consoleContains}"`);
+    }
+    if (params.consoleNotContains !== undefined && joined.includes(String(params.consoleNotContains))) {
+      failures.push(`Expected console logs NOT to contain "${params.consoleNotContains}"`);
+    }
+  }
+
+  if (checked.length === 0) {
+    const err = new Error('assert step requires at least one condition (outputPath, urlContains, urlRegex, selectorVisible, selectorExists, selectorHidden, textContains, textNotContains, consoleContains, consoleNotContains)');
+    err.code = 'INVALID_PARAMS';
+    throw err;
+  }
+
+  return { passed: failures.length === 0, checked, failures };
+}
+
+async function executeAssertStep(bridge, step, renderedParams, outputs, activeTabId, defaultWaitMs) {
+  const hasLiveDomCheck = Boolean(
+    renderedParams.urlContains || renderedParams.urlRegex
+    || renderedParams.selectorVisible || renderedParams.selectorExists || renderedParams.selectorHidden
+    || renderedParams.textContains !== undefined || renderedParams.textNotContains !== undefined
+    || renderedParams.consoleContains !== undefined || renderedParams.consoleNotContains !== undefined
+  );
+  const waitMs = typeof step.autoWaitMs === 'number'
+    ? step.autoWaitMs
+    : (typeof renderedParams.timeoutMs === 'number'
+      ? renderedParams.timeoutMs
+      : (hasLiveDomCheck ? Math.min(defaultWaitMs, 3000) : 0));
+
+  const deadline = Date.now() + Math.max(0, waitMs);
+  let lastEval;
+  while (true) {
+    lastEval = await evaluateAssertOnce(bridge, renderedParams, outputs, activeTabId);
+    if (lastEval.passed) {
+      return { asserted: true, checked: lastEval.checked };
+    }
+    if (!hasLiveDomCheck || Date.now() >= deadline) {
+      const err = new Error(`Assertion failed: ${lastEval.failures.join('; ')}`);
+      err.code = 'ASSERTION_FAILED';
+      err.failures = lastEval.failures;
+      throw err;
+    }
+    await sleep(200);
+  }
+}
+
 export async function runScript(bridge, script, options = {}) {
   const startedAt = Date.now();
   const defaults = script.defaults || {};
@@ -359,88 +529,92 @@ export async function runScript(bridge, script, options = {}) {
           });
         }
 
-        const rpcParams = buildRpcParamsForStep(
-          step,
-          renderedParams,
-          renderedLocators,
-          renderedSourceLocators,
-          renderedTargetLocators,
-          activeTabId
-        );
-
-        // Local file upload support inside script playback
-        if (step.action === 'upload_file' && Array.isArray(rpcParams.filePaths) && rpcParams.filePaths.length > 0) {
-          const files = [];
-          for (const fp of rpcParams.filePaths) {
-            const buf = await fs.readFile(fp);
-            files.push({
-              name: path.basename(fp),
-              mimeType: inferMimeType(fp),
-              base64: buf.toString('base64')
-            });
-          }
-          delete rpcParams.filePaths;
-          rpcParams.files = files;
-        }
-
-        // Handle backgroundWindow override on first open_tab step if caller asked for it
-        if (step.action === 'open_tab' && options.backgroundWindow && rpcParams.backgroundWindow === undefined) {
-          rpcParams.backgroundWindow = true;
-        }
-
-        const rpcTimeoutMs = step.timeoutMs || (
-          step.action === 'wait'
-            ? Math.max(rpcParams.timeoutMs || 10000, rpcParams.ms || 0) + 5000
-            : (step.action === 'navigate' || step.action === 'open_tab'
-              ? (rpcParams.timeoutMs || 15000) + 5000
-              : 30000)
-        );
-
-        const isTargeted = TARGETED_ACTIONS.has(step.action)
-          && Boolean(
-            rpcParams.locators?.length
-            || rpcParams.selector
-            || rpcParams.xpath
-            || rpcParams.text
-            || rpcParams.sourceLocators?.length
+        if (step.action === 'assert') {
+          stepResult = await executeAssertStep(bridge, step, renderedParams, outputs, activeTabId, defaultAutoWaitMs);
+        } else {
+          const rpcParams = buildRpcParamsForStep(
+            step,
+            renderedParams,
+            renderedLocators,
+            renderedSourceLocators,
+            renderedTargetLocators,
+            activeTabId
           );
 
-        if (isTargeted && autoWaitMs > 0) {
-          const deadline = Date.now() + autoWaitMs;
-          while (true) {
-            try {
-              stepResult = await bridge.call(step.action, rpcParams, { timeoutMs: rpcTimeoutMs, skipTrace: true });
-              break;
-            } catch (err) {
-              if (!isRetryableAutoWaitError(err) || Date.now() >= deadline) {
-                throw err;
-              }
-              await sleep(200);
+          // Local file upload support inside script playback
+          if (step.action === 'upload_file' && Array.isArray(rpcParams.filePaths) && rpcParams.filePaths.length > 0) {
+            const files = [];
+            for (const fp of rpcParams.filePaths) {
+              const buf = await fs.readFile(fp);
+              files.push({
+                name: path.basename(fp),
+                mimeType: inferMimeType(fp),
+                base64: buf.toString('base64')
+              });
             }
+            delete rpcParams.filePaths;
+            rpcParams.files = files;
           }
-        } else {
-          stepResult = await bridge.call(step.action, rpcParams, { timeoutMs: rpcTimeoutMs, skipTrace: true });
-        }
 
-        // Save screenshot to disk if savePath is specified
-        if (step.action === 'screenshot' && rpcParams.savePath && stepResult?.base64) {
-          await fs.mkdir(path.dirname(rpcParams.savePath), { recursive: true });
-          await fs.writeFile(rpcParams.savePath, Buffer.from(stepResult.base64, 'base64'));
-          stepResult = {
-            tabId: stepResult.tabId,
-            title: stepResult.title,
-            url: stepResult.url,
-            mimeType: stepResult.mimeType,
-            savedTo: rpcParams.savePath
-          };
-        } else if (step.action === 'screenshot' && stepResult?.base64) {
-          stepResult = {
-            tabId: stepResult.tabId,
-            title: stepResult.title,
-            url: stepResult.url,
-            mimeType: stepResult.mimeType,
-            base64Bytes: stepResult.base64.length
-          };
+          // Handle backgroundWindow override on first open_tab step if caller asked for it
+          if (step.action === 'open_tab' && options.backgroundWindow && rpcParams.backgroundWindow === undefined) {
+            rpcParams.backgroundWindow = true;
+          }
+
+          const rpcTimeoutMs = step.timeoutMs || (
+            step.action === 'wait'
+              ? Math.max(rpcParams.timeoutMs || 10000, rpcParams.ms || 0) + 5000
+              : (step.action === 'navigate' || step.action === 'open_tab'
+                ? (rpcParams.timeoutMs || 15000) + 5000
+                : 30000)
+          );
+
+          const isTargeted = TARGETED_ACTIONS.has(step.action)
+            && Boolean(
+              rpcParams.locators?.length
+              || rpcParams.selector
+              || rpcParams.xpath
+              || rpcParams.text
+              || rpcParams.sourceLocators?.length
+            );
+
+          if (isTargeted && autoWaitMs > 0) {
+            const deadline = Date.now() + autoWaitMs;
+            while (true) {
+              try {
+                stepResult = await bridge.call(step.action, rpcParams, { timeoutMs: rpcTimeoutMs, skipTrace: true });
+                break;
+              } catch (err) {
+                if (!isRetryableAutoWaitError(err) || Date.now() >= deadline) {
+                  throw err;
+                }
+                await sleep(200);
+              }
+            }
+          } else {
+            stepResult = await bridge.call(step.action, rpcParams, { timeoutMs: rpcTimeoutMs, skipTrace: true });
+          }
+
+          // Save screenshot to disk if savePath is specified
+          if (step.action === 'screenshot' && rpcParams.savePath && stepResult?.base64) {
+            await fs.mkdir(path.dirname(rpcParams.savePath), { recursive: true });
+            await fs.writeFile(rpcParams.savePath, Buffer.from(stepResult.base64, 'base64'));
+            stepResult = {
+              tabId: stepResult.tabId,
+              title: stepResult.title,
+              url: stepResult.url,
+              mimeType: stepResult.mimeType,
+              savedTo: rpcParams.savePath
+            };
+          } else if (step.action === 'screenshot' && stepResult?.base64) {
+            stepResult = {
+              tabId: stepResult.tabId,
+              title: stepResult.title,
+              url: stepResult.url,
+              mimeType: stepResult.mimeType,
+              base64Bytes: stepResult.base64.length
+            };
+          }
         }
 
         // Track active tabId across steps

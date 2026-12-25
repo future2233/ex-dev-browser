@@ -76,21 +76,27 @@ Always locate targets by fresh `ref` from `browser_snapshot` / `browser_query`, 
 - Internal browser URLs (`chrome://`, `se://`, `qax://`, `360se://`, `chrome-extension://`, `edge://`, `devtools://`) cannot be scripted and are intentionally rejected.
 - If the user runs **both** Google Chrome and QiAnXin Browser simultaneously, the local bridge keeps one active extension WebSocket per port. Either pause the unused browser's extension toggle in its popup, or run a second bridge/MCP instance on another port (e.g., `--port 19368`) and match that port in the extension's options page.
 
-## 6. Reusable Action Scripts (Record Once, Fast-Replay Without LLM Assembly)
+## 6. Reusable Action Scripts (Try-First, Assert, Self-Heal & Versioned Replay)
 
-When a multi-step browser workflow is worth repeating, save it as a declarative JSON Playbook so future runs execute in one tool call (or via HTTP / Popup UI / exported `.mjs`/`.py`) with zero per-step LLM round-trips:
+When a multi-step browser workflow is repeatable, prefer running and evolving a declarative JSON Playbook so routine executions finish in one tool call (or via HTTP / Popup UI / exported `.mjs`/`.py`) with zero per-step LLM assembly:
 
-1. **Explore & Record**:
+1. **Try Existing Script First**:
+   - Call `browser_script_manage({ operation: "list" })` first; if a matching script exists, try running it immediately via `browser_script_run({ scriptId, inputs, openNewTab: true })` before falling back to manual step-by-step exploration.
+2. **Explore, Record & Compile**:
    - Bridge passively buffers recent RPC calls (with durable fallback CSS/`role+text`/XPath `locators` captured automatically by `content.js`), OR call `browser_script_record({ operation: "start", tabId })` before exploring to isolate a clean session.
-2. **Compile & Save (`browser_script_save`)**:
    - Call `browser_script_save({ fromTrace: true, id: "my-flow", name: "My Workflow", parameterize: { "demo-query": "keyword" } })` — automatically strips transient `ref`s, deduplicates consecutive edits, redacts password inputs into `{{password}}`, attaches durable fallback `locators`, and derives `allowedOrigins`.
-   - Or pass explicit `steps` directly for full control (`saveAs`, `extractPath`, `waitAfter`, `confirm: true`).
-3. **Fast Replay (`browser_script_run`)**:
-   - Execute with `browser_script_run({ scriptId: "my-flow", inputs: { keyword: "new-query" }, openNewTab: true })`.
-   - Built-in auto-wait + multi-locator fallback handles async SPA rendering automatically.
-   - **Hybrid self-healing**: if a step fails (UI change / unexpected popup), `browser_script_run` returns `failedStepIndex` and `breakpointContext` (current URL, overlays, compact snapshot) so you only need to heal from that step and update the script.
-4. **Manage & Export (`browser_script_manage`)**:
-   - `list` / `get` / `delete` / `export` (`format: "mjs"` or `"py"` to generate standalone local scripts).
+   - Add explicit `assert` steps at key milestones or the end of the workflow (`textContains`, `textNotContains`, `selectorVisible`, `selectorHidden`, `urlContains`, `consoleContains`, or `outputPath` + `notEmpty`/`contains`/`minLength`/`equals`) so unexpected business outcomes fail explicitly instead of silently passing.
+3. **Autonomous Self-Healing Loop (Try → Diagnose → Update In-Place → Re-Verify)**:
+   - After compiling a new script OR running an existing one, verify both `ok === true` and expected `outputs`.
+   - If a step fails (`status: "failed"`, including `NOT_FOUND` or `ASSERTION_FAILED`) OR `outputs` do not match expectations:
+     1. Inspect `failedStepIndex`, `error`, `outputs`, and the automatic `breakpointContext` (current URL, overlays, compact snapshot); run targeted `browser_query` / `browser_snapshot` / `browser_console` on the live `tabId` if extra detail is needed.
+     2. Fetch the script via `browser_script_manage({ operation: "get", scriptId })`, fix the broken `steps` / `locators` / waits / `assert` conditions, and update it in place using `browser_script_save` with the **same `id`** (auto-increments `version` and automatically archives the previous version under `.history/`).
+     3. Validate the fix (either resuming with `tabId` + `startStepIndex: failedStepIndex`, then doing a clean full re-run with `openNewTab: true` to confirm end-to-end stability).
+   - Cap autonomous self-healing at **2–3 repair rounds** per task to avoid infinite retry loops; if still failing, report the exact failing step and diagnosis to the user.
+4. **Version History, Rollback & Standalone Export (`browser_script_manage`)**:
+   - Every overwrite automatically keeps up to 10 prior snapshots in `.history/<scriptId>/`.
+   - Inspect prior versions with `browser_script_manage({ operation: "history", scriptId })`, or revert a regressed edit with `browser_script_manage({ operation: "rollback", scriptId, version })`.
+   - Export standalone zero-dependency Node/Python scripts via `browser_script_manage({ operation: "export", scriptId, format: "mjs" | "py", savePath })`.
 
 ## 7. Safety & Human-in-the-Loop Discipline
 

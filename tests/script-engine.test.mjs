@@ -162,6 +162,24 @@ test('script-store validates IDs, persists scripts atomically, increments versio
     assert.equal(v2.version, 2);
     assert.equal(store.listScripts().length, 1);
 
+    // History archives v1 before saving v2; rollback restores v1 as v3 and archives v2
+    const hist1 = store.getScriptHistory('demo-search');
+    assert.equal(hist1.currentVersion, 2);
+    assert.equal(hist1.historyCount, 1);
+    assert.equal(hist1.history[0].version, 1);
+
+    const rolled = store.rollbackScript('demo-search', 1);
+    assert.equal(rolled.rolledBack, true);
+    assert.equal(rolled.previousVersion, 2);
+    assert.equal(rolled.restoredFromVersion, 1);
+    assert.equal(rolled.newVersion, 3);
+    assert.equal(rolled.script.description, '');
+    assert.equal(rolled.script.rolledBackFromVersion, 1);
+
+    const hist2 = store.getScriptHistory('demo-search');
+    assert.equal(hist2.currentVersion, 3);
+    assert.deepEqual(hist2.history.map((h) => h.version), [2, 1]);
+
     const mjs = exportScriptCode(v2, 'mjs', { port: 19366 });
     assert.equal(mjs.filename, 'demo-search.mjs');
     assert.ok(mjs.code.includes('/scripts/run'));
@@ -524,6 +542,106 @@ test('End-to-end: explore with MCP tools -> compile from trace -> fast replay wi
     })).content[0].text);
     assert.equal(exportedMjs.filename, 'customs-bill-query.mjs');
     assert.ok(exportedMjs.code.includes('customs-bill-query'));
+
+    // 8. End-to-end assert step + Agent autonomous self-healing in-place update + history & rollback
+    await client.callTool({
+      name: 'browser_script_save',
+      arguments: {
+        id: 'self-heal-demo',
+        name: '自愈演练剧本',
+        allowedOrigins: ['https://demo.customs.test'],
+        steps: [
+          { action: 'fill', locators: [{ selector: '#bill-no' }], params: { value: 'HEAL-001' } },
+          { action: 'click', locators: [{ selector: '#wrong-submit-btn' }], autoWaitMs: 200, params: { waitAfterMs: 0 } },
+          { action: 'get_page_data', params: { selector: '#result-tbl', sections: ['tables'] }, saveAs: 'tbl' },
+          {
+            action: 'assert',
+            params: {
+              urlContains: 'demo.customs.test',
+              selectorVisible: '#async-confirm-btn',
+              textContains: 'HEAL-001',
+              textNotContains: 'ERROR_BANNER',
+              outputPath: 'tbl.tables.0.rows',
+              minLength: 1,
+              contains: 'HEAL-001'
+            }
+          }
+        ]
+      }
+    });
+
+    // Try-run v1 -> fails at step 1 (#wrong-submit-btn) and returns breakpointContext
+    const healFail1 = JSON.parse((await client.callTool({
+      name: 'browser_script_run',
+      arguments: { scriptId: 'self-heal-demo', tabId: 55 }
+    })).content[0].text);
+    assert.equal(healFail1.ok, false);
+    assert.equal(healFail1.failedStepIndex, 1);
+    assert.ok(healFail1.breakpointContext.elements.some((e) => e.selectorHint === '#search-btn'));
+
+    // Agent inspects script, fixes broken locator in place -> saves as v2
+    const loadedV1 = JSON.parse((await client.callTool({
+      name: 'browser_script_manage',
+      arguments: { operation: 'get', scriptId: 'self-heal-demo' }
+    })).content[0].text);
+    loadedV1.steps[1].locators = [{ selector: '#search-btn' }];
+    const savedV2 = JSON.parse((await client.callTool({
+      name: 'browser_script_save',
+      arguments: loadedV1
+    })).content[0].text);
+    assert.equal(savedV2.script.version, 2);
+
+    // Re-run v2 -> passes all 4 steps including async selectorVisible + outputPath assert!
+    const healPass = JSON.parse((await client.callTool({
+      name: 'browser_script_run',
+      arguments: { scriptId: 'self-heal-demo', tabId: 55 }
+    })).content[0].text);
+    assert.equal(healPass.ok, true);
+    assert.equal(healPass.completedCount, 4);
+
+    // Assert failure explicitly triggers ASSERTION_FAILED + breakpointContext
+    const badAssert = JSON.parse((await client.callTool({
+      name: 'browser_script_run',
+      arguments: {
+        tabId: 55,
+        script: {
+          id: 'bad-assert-inline',
+          name: '断言失败测试',
+          steps: [
+            { action: 'assert', autoWaitMs: 250, params: { textContains: 'NEVER_APPEARS_TEXT' } }
+          ]
+        }
+      }
+    })).content[0].text);
+    assert.equal(badAssert.ok, false);
+    assert.equal(badAssert.code, 'ASSERTION_FAILED');
+    assert.ok(badAssert.error.includes('NEVER_APPEARS_TEXT'));
+    assert.ok(badAssert.breakpointContext.elements.length > 0);
+
+    // Verify history & rollback via MCP tool AND follower proxy client
+    const histRes = JSON.parse((await client.callTool({
+      name: 'browser_script_manage',
+      arguments: { operation: 'history', scriptId: 'self-heal-demo' }
+    })).content[0].text);
+    assert.equal(histRes.currentVersion, 2);
+    assert.equal(histRes.history.length, 1);
+    assert.equal(histRes.history[0].version, 1);
+
+    const proxyHist = await proxyClient.getScriptHistory('self-heal-demo');
+    assert.equal(proxyHist.currentVersion, 2);
+
+    const rollbackRes = JSON.parse((await client.callTool({
+      name: 'browser_script_manage',
+      arguments: { operation: 'rollback', scriptId: 'self-heal-demo', version: 1 }
+    })).content[0].text);
+    assert.equal(rollbackRes.rolledBack, true);
+    assert.equal(rollbackRes.newVersion, 3);
+    assert.equal(rollbackRes.script.steps[1].locators[0].selector, '#wrong-submit-btn');
+
+    // Roll back again via proxy client to v2 (the fixed version!)
+    const proxyRollback = await proxyClient.rollbackScript('self-heal-demo', 2);
+    assert.equal(proxyRollback.newVersion, 4);
+    assert.equal(proxyRollback.script.steps[1].locators[0].selector, '#search-btn');
   } finally {
     if (proxyClient) await proxyClient.close().catch(() => {});
     if (extWs) extWs.close();

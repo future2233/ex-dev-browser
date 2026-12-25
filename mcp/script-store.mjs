@@ -25,7 +25,8 @@ export const SUPPORTED_SCRIPT_ACTIONS = new Set([
   'screenshot',
   'storage',
   'console',
-  'network'
+  'network',
+  'assert'
 ]);
 
 export function resolveDefaultScriptsDir() {
@@ -226,6 +227,9 @@ export function validateAndNormalizeScript(raw, existing = null) {
   if (defaults && Object.keys(defaults).length > 0) {
     script.defaults = defaults;
   }
+  if (typeof raw.rolledBackFromVersion === 'number') {
+    script.rolledBackFromVersion = raw.rolledBackFromVersion;
+  }
   return script;
 }
 
@@ -401,6 +405,7 @@ if (!resp.ok || !data.ok) {
 
 export function createScriptStore(options = {}) {
   const scriptsDir = path.resolve(options.scriptsDir || resolveDefaultScriptsDir());
+  const maxHistory = Math.max(1, Math.min(50, Number(options.maxHistory) || 10));
 
   function ensureDir() {
     fs.mkdirSync(scriptsDir, { recursive: true });
@@ -409,6 +414,37 @@ export function createScriptStore(options = {}) {
   function filePathFor(id) {
     const safeId = sanitizeScriptId(id);
     return path.join(scriptsDir, `${safeId}.json`);
+  }
+
+  function historyDirFor(id) {
+    const safeId = sanitizeScriptId(id);
+    return path.join(scriptsDir, '.history', safeId);
+  }
+
+  function archiveVersion(script) {
+    if (!script || !script.id || typeof script.version !== 'number') return;
+    const hDir = historyDirFor(script.id);
+    fs.mkdirSync(hDir, { recursive: true });
+    const snapPath = path.join(hDir, `v${script.version}.json`);
+    fs.writeFileSync(snapPath, JSON.stringify(script, null, 2) + '\n', 'utf8');
+
+    // Prune older snapshots beyond maxHistory
+    const files = fs.readdirSync(hDir)
+      .map((name) => {
+        const m = /^v(\d+)\.json$/.exec(name);
+        return m ? { name, version: Number(m[1]) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.version - a.version);
+    for (const stale of files.slice(maxHistory)) {
+      try { fs.unlinkSync(path.join(hDir, stale.name)); } catch { /* ignore */ }
+    }
+  }
+
+  function writeAtomic(fp, data) {
+    const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, fp);
   }
 
   function listScripts() {
@@ -450,12 +486,97 @@ export function createScriptStore(options = {}) {
         existing = null;
       }
     }
+    if (existing) {
+      archiveVersion(existing);
+    }
     const normalized = validateAndNormalizeScript(rawScript, existing);
-    const fp = filePathFor(normalized.id);
-    const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, fp);
+    writeAtomic(filePathFor(normalized.id), normalized);
     return normalized;
+  }
+
+  function getScriptHistory(id) {
+    const safeId = sanitizeScriptId(id);
+    const current = getScript(safeId);
+    const hDir = historyDirFor(safeId);
+    const versions = [];
+    if (fs.existsSync(hDir)) {
+      for (const entry of fs.readdirSync(hDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const m = /^v(\d+)\.json$/.exec(entry.name);
+        if (!m) continue;
+        try {
+          const snap = JSON.parse(fs.readFileSync(path.join(hDir, entry.name), 'utf8'));
+          versions.push({
+            version: snap.version || Number(m[1]),
+            name: snap.name || safeId,
+            description: snap.description || '',
+            stepCount: Array.isArray(snap.steps) ? snap.steps.length : 0,
+            updatedAt: snap.updatedAt || null
+          });
+        } catch {
+          // ignore unreadable history entry
+        }
+      }
+    }
+    versions.sort((a, b) => b.version - a.version);
+    return {
+      id: safeId,
+      currentVersion: current.version || 1,
+      historyCount: versions.length,
+      history: versions
+    };
+  }
+
+  function rollbackScript(id, targetVersion = null) {
+    const safeId = sanitizeScriptId(id);
+    const current = getScript(safeId);
+    const hDir = historyDirFor(safeId);
+    if (!fs.existsSync(hDir)) {
+      const err = new Error(`No version history available for script "${safeId}"`);
+      err.code = 'HISTORY_NOT_FOUND';
+      throw err;
+    }
+    const available = fs.readdirSync(hDir)
+      .map((name) => {
+        const m = /^v(\d+)\.json$/.exec(name);
+        return m ? { name, version: Number(m[1]) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.version - a.version);
+
+    if (available.length === 0) {
+      const err = new Error(`No version history available for script "${safeId}"`);
+      err.code = 'HISTORY_NOT_FOUND';
+      throw err;
+    }
+
+    const chosen = typeof targetVersion === 'number'
+      ? available.find((v) => v.version === targetVersion)
+      : available[0];
+
+    if (!chosen) {
+      const err = new Error(`Version v${targetVersion} not found in history for script "${safeId}". Available: ${available.map((v) => `v${v.version}`).join(', ')}`);
+      err.code = 'HISTORY_NOT_FOUND';
+      throw err;
+    }
+
+    const snapshot = JSON.parse(fs.readFileSync(path.join(hDir, chosen.name), 'utf8'));
+    archiveVersion(current);
+    const restored = validateAndNormalizeScript({
+      ...snapshot,
+      id: safeId,
+      version: (current.version || 1) + 1,
+      rolledBackFromVersion: chosen.version
+    }, current);
+    writeAtomic(filePathFor(safeId), restored);
+    return {
+      rolledBack: true,
+      id: safeId,
+      previousVersion: current.version || 1,
+      restoredFromVersion: chosen.version,
+      newVersion: restored.version,
+      script: restored
+    };
   }
 
   function deleteScript(id) {
@@ -467,6 +588,10 @@ export function createScriptStore(options = {}) {
       throw err;
     }
     fs.unlinkSync(fp);
+    const hDir = historyDirFor(safeId);
+    if (fs.existsSync(hDir)) {
+      fs.rmSync(hDir, { recursive: true, force: true });
+    }
     return { deleted: true, id: safeId };
   }
 
@@ -475,6 +600,8 @@ export function createScriptStore(options = {}) {
     listScripts,
     getScript,
     saveScript,
+    getScriptHistory,
+    rollbackScript,
     deleteScript,
     exportScript(id, format = 'mjs', opts = {}) {
       const script = getScript(id);

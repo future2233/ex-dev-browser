@@ -30,9 +30,9 @@
 | | `browser_upload_file` | `upload_file` | target + `filePaths` (MCP reads local files and sends base64 payload to extension) |
 | | `browser_wait` | `wait` | `tabId`, `selector`, `state`, `text`, `exact`, `urlContains`, `urlRegex`, `domStableMs`, `ms`, `timeoutMs` |
 | **Scripts & Replay** | `browser_script_record` | `GET /trace` / `POST /trace/*` | `operation` (`start`/`stop`/`status`/`get_trace`/`clear`), `tabId`, `source`, `onlyOk`, `limit` |
-| | `browser_script_save` | `POST /scripts` | `id`, `name`, `fromTrace` (`true` auto-compiles trace with durable `locators` & password redaction), `parameterize`, `steps`, `inputs`, `allowedOrigins` |
-| | `browser_script_run` | `POST /scripts/:id/run` | `scriptId` or inline `script`, `inputs`, `tabId`, `openNewTab`, `backgroundWindow`, `confirmed`, `startStepIndex`, `dryRun` |
-| | `browser_script_manage` | `GET/DELETE /scripts*` | `operation` (`list`/`get`/`delete`/`export`), `scriptId`, `format` (`mjs`/`py`/`json`), `savePath` |
+| | `browser_script_save` | `POST /scripts` | `id`, `name`, `fromTrace` (`true` auto-compiles trace with durable `locators` & password redaction), `parameterize`, `steps` (supports `assert`), `inputs`, `allowedOrigins`; overwriting archives prior version to `.history/` |
+| | `browser_script_run` | `POST /scripts/:id/run` | `scriptId` or inline `script`, `inputs`, `tabId`, `openNewTab`, `backgroundWindow`, `confirmed`, `startStepIndex`, `dryRun` (returns `breakpointContext` on failure/`ASSERTION_FAILED`) |
+| | `browser_script_manage` | `GET/POST/DELETE /scripts*` | `operation` (`list`/`get`/`delete`/`history`/`rollback`/`export`), `scriptId`, `version`, `format` (`mjs`/`py`/`json`), `savePath` |
 
 ## 2. Three Harness Integration Transports
 

@@ -586,7 +586,7 @@ export function registerBrowserTools(server, bridge) {
   const scriptStepSchema = z.object({
     id: z.string().optional(),
     name: z.string().optional(),
-    action: z.string().describe('Action name (navigate, open_tab, click, fill, select, check, hover, press_key, scroll, drag, upload_file, wait, get_page_data, query, snapshot, screenshot, storage, console, network)'),
+    action: z.string().describe('Action name (navigate, open_tab, click, fill, select, check, hover, press_key, scroll, drag, upload_file, wait, get_page_data, query, snapshot, screenshot, storage, console, network, assert)'),
     locators: z.array(locatorSchema).optional().describe('Ordered fallback locators (CSS / role+text / XPath) tried in priority order'),
     sourceLocators: z.array(locatorSchema).optional().describe('Ordered source locators for drag'),
     targetLocators: z.array(locatorSchema).optional().describe('Ordered target locators for drag'),
@@ -675,10 +675,11 @@ export function registerBrowserTools(server, bridge) {
 
   server.tool(
     'browser_script_manage',
-    'List, inspect, delete, or export saved browser scripts as standalone zero-dependency Node (.mjs) or Python (.py) scripts that invoke the local ex-dev bridge directly.',
+    'List, inspect, delete, check version history, rollback to a previous version, or export saved browser scripts as standalone zero-dependency Node (.mjs) or Python (.py) scripts.',
     {
-      operation: z.enum(['list', 'get', 'delete', 'export']).describe('Management operation'),
-      scriptId: z.string().optional().describe('Target script ID (required for get, delete, export)'),
+      operation: z.enum(['list', 'get', 'delete', 'export', 'history', 'rollback']).describe('Management operation'),
+      scriptId: z.string().optional().describe('Target script ID (required for get, delete, export, history, rollback)'),
+      version: z.number().int().min(1).optional().describe('Optional target version number for operation="rollback" (defaults to latest archived version)'),
       format: z.enum(['mjs', 'py', 'json']).optional().describe('Export format for operation="export" (default mjs)'),
       savePath: z.string().optional().describe('Optional local file path to write exported code to disk')
     },
@@ -692,6 +693,12 @@ export function registerBrowserTools(server, bridge) {
         case 'delete':
           if (!args.scriptId) throw new Error('scriptId is required for operation="delete"');
           return okText(await bridge.deleteScript(args.scriptId));
+        case 'history':
+          if (!args.scriptId) throw new Error('scriptId is required for operation="history"');
+          return okText(await bridge.getScriptHistory(args.scriptId));
+        case 'rollback':
+          if (!args.scriptId) throw new Error('scriptId is required for operation="rollback"');
+          return okText(await bridge.rollbackScript(args.scriptId, args.version));
         case 'export': {
           if (!args.scriptId) throw new Error('scriptId is required for operation="export"');
           const exported = await bridge.exportScript(args.scriptId, args.format || 'mjs');

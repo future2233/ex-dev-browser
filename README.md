@@ -10,7 +10,7 @@
 - **固定公钥 ID 免配置自动配对**：扩展内嵌固定 RSA-2048 公钥（固定扩展 ID：`gnojeeekamejlghchhoghkenekifecpa`），本地 Bridge 默认锁定该扩展 ID 白名单自动配对，用户装好即连，无需手动填写 Token，同时拦截普通网页（防 CSWSH）与第三方扩展的未授权连接。
 - **全动态模式 + 完整取数 + 无 CDP 控制台/接口观测**：不依赖固定场景或字段白名单；自动扫描主文档、多层级 `iframe` 与 open Shadow DOM，分配跨帧引用 `ref`（如 `f0:e12`），支持分页完整提取全文、Markdown 结构、全量表单/表格/链接/图片/浮层及原始 HTML；同时内置 `MAIN` world 被动环形缓冲与只读 `webRequest` 监听，可直接读取页面 Console 日志、未捕获异常以及 `fetch`/`XHR` 接口 JSON 请求体与响应体（自动跳过 SSE 流防止阻塞）。
 - **全类型页面交互**：不仅覆盖原生 `<select>` 与异步自定义下拉/搜索下拉/多级级联（`optionPath`），还完整覆盖点击（单击/双击/右键/组合键/坐标）、输入（`set`/逐字 `type`/`append`，兼容 React/Vue 受控组件与 `contenteditable`）、复选框/Switch 幂等勾选、悬停捕获菜单、键盘按键、容器与整页滚动、Pointer+HTML5 拖拽、本机文件 `DataTransfer` 上传、动态等待（选择器/文本/URL/DOM 稳定静默窗口）及可见视口截图。
-- **可复用动作剧本与一键快跑（Record & Replay）**：内置自动轨迹录制、稳定多级定位指纹（CSS + `role/text` + 相对 XPath + Shadow DOM `>>>` 自动降级）与声明式 JSON 剧本引擎；Agent 探索完成一次后即可通过 `browser_script_save` 固化并参数化（自动去除瞬态 `ref`、自动脱敏密码字段为 `{{password}}`），后续通过 `browser_script_run`、HTTP `/scripts/:id/run`、插件弹窗「快捷脚本」面板或导出的独立 `.mjs`/`.py` 脚本**零 LLM 推理秒级复跑**；单步失败时返回 `breakpointContext` 供 Agent 断点自愈。
+- **可复用动作剧本、断言自愈与版本回滚（Record, Assert & Replay）**：内置自动轨迹录制、稳定多级定位指纹（CSS + `role/text` + 相对 XPath + Shadow DOM `>>>` 自动降级）、`assert` 业务结果断言与声明式 JSON 剧本引擎；Agent 探索完成一次后即可通过 `browser_script_save` 固化并参数化（自动去除瞬态 `ref`、自动脱敏密码字段为 `{{password}}`），后续优先通过 `browser_script_run`、HTTP `/scripts/:id/run`、插件弹窗「快捷脚本」面板或导出的独立 `.mjs`/`.py` 脚本**零 LLM 推理秒级复跑**；单步或断言失败时返回 `breakpointContext` 供 Agent 原地修复更新并自动留存 `.history/` 历史版本支持一键回滚。
 - **多 Agent 并发复用与纯后台无打扰模式**：MCP 启动时默认在 `127.0.0.1:19366` 建立本地 Bridge，多个本机 Agent / Harness 并发启动自动走 Leader/Follower 代理复用；支持 `browser_open_tab({ url, backgroundWindow: true })` 在不抢焦点（`focused: false`）的独立底层工作窗口中运行后台任务、自动设置 `autoDiscardable: false` 防休眠，并将 `browser_wait` 与 `click`/`hover`/`press_key` 的 `waitAfterMs` 定时调度统一放在不受后台标签页节流的 Service Worker 中执行；同时在 `browser_snapshot` / `browser_get_page_data` / `browser_status` 中透出 `visibilityState` 与 `likelyOccluded` 遮挡诊断。
 
 ---
@@ -199,9 +199,9 @@ Windows 版 Chrome 在窗口被其他最大化软件 **100% 遮挡**时会触发
 | | `browser_upload_file` | 从本机读取文件并通过 `DataTransfer` 注入 `<input type="file">`，无需系统文件对话框 |
 | | `browser_wait` | 动态等待选择器状态、文本出现/消失、URL 匹配、DOM 静默稳定（`domStableMs`）或延时 |
 | **动作录制与脚本复用** | `browser_script_record` | 控制或查看 Bridge 动作轨迹录制（支持 `start`/`stop`/`status`/`get_trace`/`clear`；未手动开启也自动环形缓冲近期动作） |
-| | `browser_script_save` | 保存/更新可复用 JSON 动作剧本；支持 `fromTrace: true` 一键编译探索轨迹（去噪、去瞬态 `ref`、保留多级稳定定位器、密码自动脱敏、参数化） |
-| | `browser_script_run` | 零 LLM 秒级回放已保存或内联剧本；内置 `{{var}}` 参数注入、Auto-Wait 与定位降级、结果提取 `outputs`、确认门禁与失败断点快照 `breakpointContext` |
-| | `browser_script_manage` | 列出、查看、删除已保存剧本，或一键导出为零依赖独立运行的 Node `.mjs` / Python `.py` 脚本 |
+| | `browser_script_save` | 保存/原地更新可复用 JSON 动作剧本（支持 `assert` 断言步骤，覆盖更新自动归档历史版本至 `.history/`）；支持 `fromTrace: true` 一键编译探索轨迹（去噪、去瞬态 `ref`、多级定位器、密码自动脱敏、参数化） |
+| | `browser_script_run` | 零 LLM 秒级回放已保存或内联剧本；内置 `{{var}}` 参数注入、Auto-Wait 与定位降级、结果提取 `outputs`、`assert` 断言校验、确认门禁与失败断点快照 `breakpointContext` |
+| | `browser_script_manage` | 列出、查看、删除剧本，查看版本历史（`history`）、一键回滚（`rollback`），或导出为零依赖独立运行的 Node `.mjs` / Python `.py` 脚本 |
 
 ### 典型动态交互链路示例
 

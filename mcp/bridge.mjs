@@ -244,6 +244,14 @@ export function createBridgeServer(options = {}) {
     return scriptStore.deleteScript(id);
   }
 
+  function getScriptHistory(id) {
+    return scriptStore.getScriptHistory(id);
+  }
+
+  function rollbackScript(id, version = null) {
+    return scriptStore.rollbackScript(id, typeof version === 'number' ? version : null);
+  }
+
   function exportScript(id, format = 'mjs') {
     const actualPort = server.address()?.port ?? port;
     return scriptStore.exportScript(id, format, { host, port: actualPort });
@@ -295,6 +303,8 @@ export function createBridgeServer(options = {}) {
       case 'get_script': return getScript(payload.id || payload.scriptId);
       case 'save_script': return saveScript(payload);
       case 'delete_script': return deleteScript(payload.id || payload.scriptId);
+      case 'script_history': return getScriptHistory(payload.id || payload.scriptId);
+      case 'script_rollback': return rollbackScript(payload.id || payload.scriptId, payload.version);
       case 'run_script': return await runScript(payload);
       case 'export_script': return exportScript(payload.id || payload.scriptId, payload.format || 'mjs');
       case 'trace_status': return recorder.getStatus();
@@ -351,7 +361,7 @@ export function createBridgeServer(options = {}) {
     const code = err?.code || 'INTERNAL_ERROR';
     const status = code === 'EXTENSION_NOT_CONNECTED'
       ? 503
-      : (code === 'SCRIPT_NOT_FOUND'
+      : ((code === 'SCRIPT_NOT_FOUND' || code === 'HISTORY_NOT_FOUND')
         ? 404
         : (['INVALID_SCRIPT_ID', 'INVALID_PARAMS', 'MISSING_INPUT', 'EMPTY_TRACE'].includes(code) ? 400 : 500));
     sendJson(res, status, {
@@ -516,6 +526,31 @@ export function createBridgeServer(options = {}) {
         const scriptId = decodeURIComponent(scriptExportMatch[1]);
         const format = urlObj.searchParams.get('format') || 'mjs';
         sendJson(res, 200, { ok: true, result: exportScript(scriptId, format) });
+      } catch (err) {
+        sendErr(res, err);
+      }
+      return;
+    }
+
+    const scriptHistoryMatch = /^\/scripts\/([^/]+)\/history$/.exec(urlObj.pathname);
+    if (scriptHistoryMatch && req.method === 'GET') {
+      if (!checkHttpToken(req, res, urlObj)) return;
+      try {
+        const scriptId = decodeURIComponent(scriptHistoryMatch[1]);
+        sendJson(res, 200, { ok: true, result: getScriptHistory(scriptId) });
+      } catch (err) {
+        sendErr(res, err);
+      }
+      return;
+    }
+
+    const scriptRollbackMatch = /^\/scripts\/([^/]+)\/rollback$/.exec(urlObj.pathname);
+    if (scriptRollbackMatch && req.method === 'POST') {
+      if (!checkHttpToken(req, res, urlObj)) return;
+      try {
+        const body = await readJsonBody(req);
+        const scriptId = decodeURIComponent(scriptRollbackMatch[1]);
+        sendJson(res, 200, { ok: true, result: rollbackScript(scriptId, body?.version) });
       } catch (err) {
         sendErr(res, err);
       }
@@ -707,6 +742,8 @@ export function createBridgeServer(options = {}) {
     getScript,
     saveScript,
     deleteScript,
+    getScriptHistory,
+    rollbackScript,
     runScript,
     exportScript,
     getTrace,
@@ -773,6 +810,8 @@ export function createBridgeClient(options = {}) {
     getScript: (id) => requestJson('GET', `/scripts/${encodeURIComponent(id)}`),
     saveScript: (payload) => requestJson('POST', '/scripts', payload || {}),
     deleteScript: (id) => requestJson('DELETE', `/scripts/${encodeURIComponent(id)}`),
+    getScriptHistory: (id) => requestJson('GET', `/scripts/${encodeURIComponent(id)}/history`),
+    rollbackScript: (id, version = null) => requestJson('POST', `/scripts/${encodeURIComponent(id)}/rollback`, typeof version === 'number' ? { version } : {}),
     runScript: (payload) => {
       const targetPath = payload?.scriptId
         ? `/scripts/${encodeURIComponent(payload.scriptId)}/run`

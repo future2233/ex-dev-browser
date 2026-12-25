@@ -68,6 +68,12 @@ curl -X POST http://127.0.0.1:19366/scripts \
   -H "Content-Type: application/json" \
   -d '{"fromTrace":true,"id":"my-workflow","name":"业务查询剧本","parameterize":{"playwright":"keyword"}}'
 
+# 查看剧本历史版本 / 回滚到上一版或指定版本
+curl http://127.0.0.1:19366/scripts/my-workflow/history
+curl -X POST http://127.0.0.1:19366/scripts/my-workflow/rollback \
+  -H "Content-Type: application/json" \
+  -d '{"version":1}'
+
 # 导出为零依赖 Node (.mjs) 或 Python (.py) 独立脚本
 curl "http://127.0.0.1:19366/scripts/my-workflow/export?format=mjs"
 ```
