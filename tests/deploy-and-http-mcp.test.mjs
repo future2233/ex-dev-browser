@@ -80,7 +80,7 @@ async function waitForHttpHealth(url, timeoutMs = 8000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-test('Streamable HTTP MCP server serves all 27 tools, enforces auth/origin, and calls extension via Bridge', async () => {
+test('Streamable HTTP MCP server serves all 28 tools, enforces auth/origin, and calls extension via Bridge', async () => {
   const bridgePort = await pickFreePort();
   const mcpPort = await pickFreePort();
   const token = 'streamable-secret-token';
@@ -140,7 +140,7 @@ test('Streamable HTTP MCP server serves all 27 tools, enforces auth/origin, and 
     await client.connect(transport);
 
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 27);
+    assert.equal(tools.tools.length, 28);
 
     const statusRes = await client.callTool({ name: 'browser_status', arguments: {} });
     const statusJson = JSON.parse(statusRes.content[0].text);
@@ -221,7 +221,7 @@ test('packDeployBundle builds self-contained offline package (MV2+MV3+MCP stdio/
     stdioClient = new Client({ name: 'isolated-stdio-check', version: '1.0.0' }, { capabilities: {} });
     await stdioClient.connect(stdioTransport);
     const stdioTools = await stdioClient.listTools();
-    assert.equal(stdioTools.tools.length, 27);
+    assert.equal(stdioTools.tools.length, 28);
 
     const stRes = await stdioClient.callTool({ name: 'browser_status', arguments: {} });
     const stJson = JSON.parse(stRes.content[0].text);
@@ -244,7 +244,7 @@ test('packDeployBundle builds self-contained offline package (MV2+MV3+MCP stdio/
     httpClient = new Client({ name: 'isolated-http-check', version: '1.0.0' }, { capabilities: {} });
     await httpClient.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${httpMcpPort}/mcp`)));
     const httpTools = await httpClient.listTools();
-    assert.equal(httpTools.tools.length, 27);
+    assert.equal(httpTools.tools.length, 28);
 
     // 7. On Windows, verify setup-harness.ps1 installs MCP config + Skill cleanly into a temporary AGY config dir
     if (process.platform === 'win32') {

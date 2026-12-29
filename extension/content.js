@@ -2615,6 +2615,19 @@
           return queryPageHook('get_console', params);
         case 'network':
           return queryPageHook('get_network', params);
+        case 'dialog': {
+          const op = String(params.operation || 'status').toLowerCase();
+          if (op === 'arm' || op === 'set') {
+            return queryPageHook('set_dialog_policy', { ...params, enabled: true });
+          }
+          if (op === 'disarm') {
+            return queryPageHook('clear_dialog_policy', {});
+          }
+          if (op === 'clear') {
+            return queryPageHook('clear_dialog_history', {});
+          }
+          return queryPageHook('get_dialog', params);
+        }
         case 'snapshot':
           return snapshot(params);
         case 'get_page_data':

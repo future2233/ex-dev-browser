@@ -9,6 +9,8 @@ const STORAGE_KEY = 'exDevConfig';
 const MAX_LOGS = 40;
 const MAX_WEB_REQUESTS_PER_TAB = 200;
 const MAX_BROWSER_DIAGNOSTICS_PER_TAB = 100;
+const MAX_DIALOG_EVENTS_PER_TAB = 100;
+const MAX_CLOSED_DIALOG_TABS = 20;
 
 function callChrome(target, methodName, ...args) {
   const fn = target && target[methodName];
@@ -75,7 +77,88 @@ const webRequestsByTab = new Map();
 const webRequestById = new Map();
 const frameNavStateByTab = new Map();
 const browserDiagnosticsByTab = new Map();
+const dialogPolicyByTab = new Map();
+const dialogEventsByTab = new Map();
+const closedDialogTabOrder = [];
 let browserDiagSeq = 0;
+
+function normalizeBackgroundDialogAction(raw, fallback = 'dismiss') {
+  const val = String(raw || '').toLowerCase();
+  if (val === 'accept' || val === 'ok' || val === 'confirm' || val === 'yes' || val === 'true') return 'accept';
+  if (val === 'dismiss' || val === 'cancel' || val === 'no' || val === 'false') return 'dismiss';
+  if (val === 'passthrough' || val === 'native') return 'passthrough';
+  return fallback;
+}
+
+function normalizeBackgroundDialogPolicy(raw = {}) {
+  const enabled = raw.enabled !== false;
+  const defaultAction = normalizeBackgroundDialogAction(raw.defaultAction ?? raw.action, 'dismiss');
+  const defaultPromptText = raw.defaultPromptText !== undefined && raw.defaultPromptText !== null
+    ? String(raw.defaultPromptText)
+    : (raw.promptText !== undefined && raw.promptText !== null ? String(raw.promptText) : '');
+  let expiresAt = null;
+  if (typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) && raw.expiresAt > 0) {
+    expiresAt = raw.expiresAt;
+  } else if (typeof raw.ttlMs === 'number' && Number.isFinite(raw.ttlMs) && raw.ttlMs > 0) {
+    expiresAt = Date.now() + Math.min(3600000, Math.max(1000, Math.round(raw.ttlMs)));
+  }
+  const rules = [];
+  if (Array.isArray(raw.rules)) {
+    for (let i = 0; i < raw.rules.length && i < 50; i += 1) {
+      const r = raw.rules[i];
+      if (!r || typeof r !== 'object') continue;
+      const rType = ['alert', 'confirm', 'prompt', 'any'].includes(String(r.type || 'any').toLowerCase())
+        ? String(r.type || 'any').toLowerCase()
+        : 'any';
+      rules.push({
+        id: r.id ? String(r.id) : `rule_${i + 1}`,
+        type: rType,
+        match: r.match !== undefined && r.match !== null ? String(r.match) : '',
+        regex: r.regex !== undefined && r.regex !== null ? String(r.regex) : '',
+        action: normalizeBackgroundDialogAction(r.action, defaultAction),
+        promptText: r.promptText !== undefined && r.promptText !== null ? String(r.promptText) : undefined,
+        once: Boolean(r.once)
+      });
+    }
+  }
+  return {
+    enabled,
+    defaultAction,
+    defaultPromptText,
+    expiresAt,
+    rules
+  };
+}
+
+function recordBackgroundDialogEvent(tabId, frameId, entry) {
+  if (typeof tabId !== 'number' || tabId < 0 || !entry || typeof entry !== 'object') return;
+  let list = dialogEventsByTab.get(tabId);
+  if (!list) {
+    list = [];
+    dialogEventsByTab.set(tabId, list);
+  }
+  const eventId = entry.eventId || `${tabId}_${frameId}_${entry.ts || Date.now()}_${entry.type || ''}_${entry.message || ''}`;
+  if (list.some((item) => item.eventId === eventId)) return;
+  list.push({
+    ...entry,
+    eventId,
+    tabId,
+    frameId: typeof frameId === 'number' ? frameId : 0
+  });
+  if (list.length > MAX_DIALOG_EVENTS_PER_TAB) {
+    list.splice(0, list.length - MAX_DIALOG_EVENTS_PER_TAB);
+  }
+}
+
+function getActiveTabDialogPolicy(tabId) {
+  const policy = dialogPolicyByTab.get(tabId);
+  if (!policy) return null;
+  if (policy.enabled && policy.expiresAt && Date.now() > policy.expiresAt) {
+    dialogPolicyByTab.delete(tabId);
+    return null;
+  }
+  return policy;
+}
 
 const SECURITY_HEADER_NAMES = [
   'content-security-policy',
@@ -773,6 +856,16 @@ function setupWebRequestListeners() {
     }
     frameNavStateByTab.delete(tabId);
     browserDiagnosticsByTab.delete(tabId);
+    dialogPolicyByTab.delete(tabId);
+    if (dialogEventsByTab.has(tabId)) {
+      const idx = closedDialogTabOrder.indexOf(tabId);
+      if (idx >= 0) closedDialogTabOrder.splice(idx, 1);
+      closedDialogTabOrder.push(tabId);
+      while (closedDialogTabOrder.length > MAX_CLOSED_DIALOG_TABS) {
+        const oldest = closedDialogTabOrder.shift();
+        if (oldest !== undefined) dialogEventsByTab.delete(oldest);
+      }
+    }
   });
 
   if (chrome.windows && chrome.windows.onRemoved) {
@@ -842,6 +935,14 @@ function setupWebNavigationListeners() {
           status: 'committed',
           lastDiagnosis: null
         });
+        // Re-sync armed tab dialog policy across cross-origin navigations / newly committed iframes
+        const activePolicy = getActiveTabDialogPolicy(details.tabId);
+        if (activePolicy && activePolicy.enabled && !isRestrictedUrl(committedUrl)) {
+          sendToFrame(details.tabId, details.frameId, 'dialog', {
+            operation: 'arm',
+            ...activePolicy
+          }).catch(() => {});
+        }
       }
     });
   }
@@ -1620,6 +1721,14 @@ async function ensurePageHookInFrame(tabId, frameId) {
         world: 'MAIN',
         files: ['page-hook.js']
       });
+      try {
+        await callChrome(chrome.scripting, 'executeScript', {
+          target: { tabId, frameIds: [frameId] },
+          files: ['dialog-relay.js']
+        });
+      } catch {
+        // best-effort isolated-world relay for already-open tabs
+      }
       return true;
     }
     if (chrome.tabs && typeof chrome.tabs.executeScript === 'function') {
@@ -1675,6 +1784,256 @@ function queryWebRequestBuffer(tabId, params = {}) {
     totalBuffered: (webRequestsByTab.get(tabId) || []).length,
     totalMatched,
     entries: items
+  };
+}
+
+function filterDialogEntries(entries, params = {}) {
+  const typeFilter = params.type && params.type !== 'any' ? String(params.type).toLowerCase() : '';
+  const search = params.search ? String(params.search).toLowerCase() : '';
+  const limit = Math.min(MAX_DIALOG_EVENTS_PER_TAB, Math.max(1, Number(params.limit) || 50));
+
+  let items = entries.filter((item) => {
+    if (typeFilter && item.type !== typeFilter) return false;
+    if (search && !String(item.message || '').toLowerCase().includes(search)) return false;
+    return true;
+  });
+  items.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  const totalMatched = items.length;
+  if (items.length > limit) {
+    items = items.slice(items.length - limit);
+  }
+  return { totalMatched, entries: items };
+}
+
+function mergeDialogEntries(primary = [], secondary = []) {
+  const byId = new Map();
+  for (const item of [...primary, ...secondary]) {
+    if (!item || typeof item !== 'object') continue;
+    const key = item.eventId || `${item.tabId ?? ''}_${item.frameId ?? 0}_${item.ts || 0}_${item.type || ''}_${item.message || ''}`;
+    if (!byId.has(key)) {
+      byId.set(key, { ...item, eventId: key });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+async function handleDialogAction(params = {}) {
+  const op = String(params.operation || 'status').toLowerCase();
+  if (!['arm', 'set', 'disarm', 'status', 'history', 'clear'].includes(op)) {
+    throw new Error(`Unsupported dialog operation: ${op}`);
+  }
+
+  // Global history/clear across all tabs (including recently closed popup windows)
+  if ((op === 'history' || op === 'clear') && params.allTabs === true) {
+    const allEntries = [];
+    for (const list of dialogEventsByTab.values()) {
+      allEntries.push(...list);
+    }
+    if (op === 'clear') {
+      dialogEventsByTab.clear();
+      closedDialogTabOrder.length = 0;
+      return { operation: 'clear', allTabs: true, cleared: true };
+    }
+    const filtered = filterDialogEntries(allEntries, params);
+    if (params.clear) {
+      dialogEventsByTab.clear();
+      closedDialogTabOrder.length = 0;
+    }
+    return {
+      operation: 'history',
+      allTabs: true,
+      totalMatched: filtered.totalMatched,
+      entries: filtered.entries
+    };
+  }
+
+  let tab = null;
+  try {
+    tab = await resolveTab(params.tabId);
+  } catch (err) {
+    // Allow reading/clearing buffered dialog events even after a popup tab auto-closed (e.g., confirm -> window.close())
+    if ((op === 'history' || op === 'clear') && typeof params.tabId === 'number') {
+      const bgList = dialogEventsByTab.get(params.tabId) || [];
+      if (op === 'clear') {
+        dialogEventsByTab.delete(params.tabId);
+        return {
+          tabId: params.tabId,
+          tabClosed: true,
+          operation: 'clear',
+          cleared: true
+        };
+      }
+      const filtered = filterDialogEntries(bgList, params);
+      if (params.clear) {
+        dialogEventsByTab.delete(params.tabId);
+      }
+      return {
+        tabId: params.tabId,
+        tabClosed: true,
+        operation: 'history',
+        policy: null,
+        totalMatched: filtered.totalMatched,
+        entries: filtered.entries
+      };
+    }
+    throw err;
+  }
+
+  if (typeof params.tabId === 'number' && params.keepAwake !== false) {
+    await keepTabAwake(tab.id);
+  }
+
+  if (isRestrictedUrl(tab.url)) {
+    if (op === 'history' || op === 'clear') {
+      const bgList = dialogEventsByTab.get(tab.id) || [];
+      if (op === 'clear') {
+        dialogEventsByTab.delete(tab.id);
+        return { tabId: tab.id, tabUrl: tab.url, operation: 'clear', cleared: true };
+      }
+      const filtered = filterDialogEntries(bgList, params);
+      if (params.clear) dialogEventsByTab.delete(tab.id);
+      return {
+        tabId: tab.id,
+        tabUrl: tab.url,
+        operation: 'history',
+        policy: getActiveTabDialogPolicy(tab.id),
+        totalMatched: filtered.totalMatched,
+        entries: filtered.entries
+      };
+    }
+    throw new Error(`Cannot configure dialog hook on restricted Chrome page: ${tab.url}`);
+  }
+
+  const explicitFrameId = typeof params.frameId === 'number' ? params.frameId : null;
+  const includeAllFrames = explicitFrameId === null && params.allFrames !== false;
+  const inspected = await inspectTabFrames(tab.id, params.maxFrames || 15);
+  const frames = explicitFrameId !== null
+    ? (inspected.failedFrames.some((f) => f.frameId === explicitFrameId)
+      ? []
+      : [{ frameId: explicitFrameId, parentFrameId: -1, url: tab.url }])
+    : includeAllFrames
+      ? inspected.scriptableFrames
+      : (inspected.failedFrames.some((f) => f.frameId === 0)
+        ? []
+        : [{ frameId: 0, parentFrameId: -1, url: tab.url }]);
+
+  const normalizedOp = op === 'set' ? 'arm' : op;
+  let frameParams = { ...params, operation: normalizedOp };
+  let activePolicy = getActiveTabDialogPolicy(tab.id);
+
+  if (normalizedOp === 'arm') {
+    activePolicy = normalizeBackgroundDialogPolicy({ ...params, enabled: true });
+    dialogPolicyByTab.set(tab.id, activePolicy);
+    frameParams = { operation: 'arm', ...activePolicy };
+  } else if (normalizedOp === 'disarm') {
+    dialogPolicyByTab.delete(tab.id);
+    activePolicy = null;
+    frameParams = { operation: 'disarm' };
+  }
+
+  const frameEntries = [];
+  const framesSummary = [];
+  const skippedFrames = [];
+  let hookNewlyInjected = false;
+  let observedPolicy = activePolicy;
+
+  await Promise.all(frames.map(async (frame) => {
+    try {
+      let resp = await sendToFrame(tab.id, frame.frameId, 'dialog', frameParams);
+      if (resp && resp.ok && resp.data && resp.data.hookActive === false) {
+        const injected = await ensurePageHookInFrame(tab.id, frame.frameId);
+        if (injected) {
+          hookNewlyInjected = true;
+          resp = await sendToFrame(tab.id, frame.frameId, 'dialog', frameParams);
+        }
+      }
+      if (!resp || !resp.ok) {
+        skippedFrames.push({ frameId: frame.frameId, url: frame.url, reason: resp?.error || 'Frame error' });
+        return;
+      }
+      if (resp.data?.policy && (frame.frameId === 0 || !observedPolicy)) {
+        observedPolicy = resp.data.policy;
+      }
+      if (Array.isArray(resp.data?.entries)) {
+        for (const e of resp.data.entries) {
+          const enriched = { tabId: tab.id, frameId: frame.frameId, ...e };
+          frameEntries.push(enriched);
+          recordBackgroundDialogEvent(tab.id, frame.frameId, enriched);
+        }
+      }
+      framesSummary.push({
+        frameId: frame.frameId,
+        url: frame.url,
+        hookActive: Boolean(resp.data?.hookActive),
+        hookInstalledAt: resp.data?.hookInstalledAt || null
+      });
+    } catch (err) {
+      skippedFrames.push({
+        frameId: frame.frameId,
+        url: frame.url,
+        reason: String(err && err.message ? err.message : err)
+      });
+    }
+  }));
+
+  if (normalizedOp === 'clear') {
+    dialogEventsByTab.delete(tab.id);
+    return {
+      tabId: tab.id,
+      tabUrl: tab.url,
+      operation: 'clear',
+      cleared: true,
+      policy: observedPolicy,
+      framesSummary,
+      skippedFrames
+    };
+  }
+
+  const bgList = dialogEventsByTab.get(tab.id) || [];
+  const mergedAll = mergeDialogEntries(bgList, frameEntries);
+  const filtered = filterDialogEntries(mergedAll, params);
+
+  if (normalizedOp === 'history' && params.clear) {
+    dialogEventsByTab.delete(tab.id);
+  }
+
+  if (normalizedOp === 'arm' || normalizedOp === 'disarm') {
+    return {
+      tabId: tab.id,
+      tabUrl: tab.url,
+      operation: normalizedOp,
+      hookNewlyInjected,
+      policy: observedPolicy,
+      framesSummary,
+      skippedFrames
+    };
+  }
+
+  if (normalizedOp === 'status') {
+    return {
+      tabId: tab.id,
+      tabUrl: tab.url,
+      operation: 'status',
+      hookNewlyInjected,
+      policy: observedPolicy,
+      bufferedCount: mergedAll.length,
+      recentEntries: filtered.entries.slice(-10),
+      framesSummary,
+      skippedFrames
+    };
+  }
+
+  // history
+  return {
+    tabId: tab.id,
+    tabUrl: tab.url,
+    operation: 'history',
+    hookNewlyInjected,
+    policy: observedPolicy,
+    totalMatched: filtered.totalMatched,
+    entries: filtered.entries,
+    framesSummary,
+    skippedFrames
   };
 }
 
@@ -1961,6 +2320,8 @@ async function handleActionWithSwWait(tab, action, params = {}) {
     ? Math.min(maxWait, Math.max(0, params.waitAfterMs))
     : defaultWait;
 
+  const dialogCursorBefore = (dialogEventsByTab.get(tab.id) || []).length;
+
   const immediateParams = {
     ...params,
     waitAfterMs: 0,
@@ -1975,6 +2336,10 @@ async function handleActionWithSwWait(tab, action, params = {}) {
   delete result._beforeOverlayRefs;
 
   if (waitAfterMs <= 0) {
+    const newDialogs = (dialogEventsByTab.get(tab.id) || []).slice(dialogCursorBefore);
+    if (newDialogs.length > 0) {
+      result.interceptedDialogs = newDialogs;
+    }
     return result;
   }
 
@@ -2012,9 +2377,15 @@ async function handleActionWithSwWait(tab, action, params = {}) {
           }
         }
       } catch {
-        // ignore
+        // Tab may have auto-closed after an intercepted dialog -> window.close()
+        result.tabClosed = true;
       }
     }
+  }
+
+  const newDialogs = (dialogEventsByTab.get(tab.id) || []).slice(dialogCursorBefore);
+  if (newDialogs.length > 0) {
+    result.interceptedDialogs = newDialogs;
   }
 
   return result;
@@ -2339,6 +2710,10 @@ async function handleRpc(action, params) {
       return await handleConsoleOrNetwork(tab, action, params);
     }
 
+    case 'dialog': {
+      return await handleDialogAction(params);
+    }
+
     case 'click':
     case 'hover':
     case 'press_key': {
@@ -2376,8 +2751,16 @@ async function handleRpc(action, params) {
   }
 }
 
-// Popup message handler
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+// Popup & dialog relay message handler
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message && message.__exDevDialogEvent && message.entry) {
+    const tabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : -1;
+    const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+    if (tabId >= 0) {
+      recordBackgroundDialogEvent(tabId, frameId, message.entry);
+    }
+    return false;
+  }
   if (!message || !message.__exDevPopup) return;
   (async () => {
     if (message.cmd === 'get_state') {

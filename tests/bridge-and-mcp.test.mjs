@@ -150,14 +150,14 @@ test('End-to-end MCP stdio server <-> Bridge WS <-> content.js DOM Engine', asyn
   try {
     const toolsList = await client.listTools();
     const names = new Set(toolsList.tools.map((t) => t.name));
-    assert.equal(names.size, 27);
+    assert.equal(names.size, 28);
     for (const expected of [
       'browser_status', 'browser_list_tabs', 'browser_open_tab', 'browser_activate_tab', 'browser_close_tab',
       'browser_navigate', 'browser_snapshot', 'browser_get_page_data', 'browser_query',
       'browser_click', 'browser_fill', 'browser_select', 'browser_check', 'browser_hover',
       'browser_press_key', 'browser_scroll', 'browser_drag', 'browser_upload_file',
       'browser_wait', 'browser_screenshot', 'browser_storage',
-      'browser_console', 'browser_network',
+      'browser_console', 'browser_network', 'browser_dialog',
       'browser_script_record', 'browser_script_save', 'browser_script_run', 'browser_script_manage'
     ]) {
       assert.ok(names.has(expected), `Missing MCP tool: ${expected}`);

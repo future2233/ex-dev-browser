@@ -99,7 +99,7 @@ ex-dev-deploy-v${version}/
 ├── skills/
 │   └── ex-dev-browser/
 │       ├── SKILL.md                            # 通用 Agent Harness Skill（AGY / Claude / Codex / Pi 通用）
-│       └── references/tools-quickref.md        # 27 个工具与 HTTP /rpc /scripts 速查表
+│       └── references/tools-quickref.md        # 28 个工具与 HTTP /rpc /scripts 速查表
 └── harness-configs/
     ├── mcp_config.antigravity.example.json     # Antigravity (AGY) 配置模板
     ├── mcp_config.generic-stdio.example.json   # Claude Code / Cursor / Codex 配置模板

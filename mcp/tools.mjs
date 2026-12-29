@@ -531,6 +531,39 @@ export function registerBrowserTools(server, bridge) {
     async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'network', args)))
   );
 
+  server.tool(
+    'browser_dialog',
+    'Proactively intercept native JS blocking dialogs (window.alert / window.confirm / window.prompt) via MAIN-world hook without chrome.debugger banners, and inspect captured dialog history (including dialogs from full POST re-renders or auto-closed popup tabs). Call operation="arm" BEFORE clicking a button that triggers alert/confirm/prompt; dialogs already open before arming cannot be dismissed retroactively.',
+    {
+      operation: z.enum(['arm', 'disarm', 'status', 'history', 'clear'])
+        .describe('arm=enable interception policy before triggering dialogs, disarm=restore native browser dialogs, status=inspect active policy and recent count, history=read captured dialog messages/outcomes, clear=clear captured dialog history without disarming'),
+      tabId: z.number().int().optional().describe('Target tab ID (default active tab; for history/clear, works even after a popup tab has already closed)'),
+      frameId: z.number().int().optional().describe('Restrict to a specific frameId'),
+      allFrames: z.boolean().optional().describe('Apply/query across all accessible iframes (default true)'),
+      allTabs: z.boolean().optional().describe('For history/clear: read or clear buffered dialog events across all tabs (including recently closed popups)'),
+      action: z.enum(['accept', 'dismiss', 'passthrough']).optional().describe('Shorthand alias for defaultAction when operation="arm" (accept=OK/true, dismiss=Cancel/false/null, passthrough=show native dialog)'),
+      defaultAction: z.enum(['accept', 'dismiss', 'passthrough']).optional().describe('Fallback action when no rule matches during operation="arm" (default "dismiss")'),
+      defaultPromptText: z.string().optional().describe('Default string returned for window.prompt() when accepted'),
+      promptText: z.string().optional().describe('Shorthand alias for defaultPromptText'),
+      rules: z.array(z.object({
+        id: z.string().optional().describe('Optional rule identifier'),
+        type: z.enum(['any', 'alert', 'confirm', 'prompt']).optional().describe('Dialog type to match (default "any")'),
+        match: z.string().optional().describe('Case-insensitive substring match against dialog message'),
+        regex: z.string().optional().describe('Case-insensitive RegExp pattern against dialog message'),
+        action: z.enum(['accept', 'dismiss', 'passthrough']).describe('Action to take when matched'),
+        promptText: z.string().optional().describe('Prompt return text when action="accept" on window.prompt()'),
+        once: z.boolean().optional().describe('Remove this rule automatically after its first match (default false)')
+      })).optional().describe('Ordered conditional rules evaluated top-to-bottom before defaultAction'),
+      ttlMs: z.number().int().min(1000).max(3600000).optional().describe('Optional auto-disarm TTL in ms for operation="arm"'),
+      type: z.enum(['any', 'alert', 'confirm', 'prompt']).optional().describe('Filter history by dialog type'),
+      search: z.string().optional().describe('Case-insensitive substring filter on dialog message for operation="history"'),
+      limit: z.number().int().min(1).max(100).optional().describe('Max most-recent dialog entries to return (default 50)'),
+      clear: z.boolean().optional().describe('For operation="history": clear buffered entries after reading (default false)'),
+      timeoutMs: rpcTimeoutField
+    },
+    async (args) => runTool(async () => okText(await callWithRpcTimeout(bridge, 'dialog', args)))
+  );
+
   // --- Reusable Action Scripts (Playbooks) & Trace Recording ---
 
   server.tool(
@@ -586,7 +619,7 @@ export function registerBrowserTools(server, bridge) {
   const scriptStepSchema = z.object({
     id: z.string().optional(),
     name: z.string().optional(),
-    action: z.string().describe('Action name (navigate, open_tab, click, fill, select, check, hover, press_key, scroll, drag, upload_file, wait, get_page_data, query, snapshot, screenshot, storage, console, network, assert)'),
+    action: z.string().describe('Action name (navigate, open_tab, click, fill, select, check, hover, press_key, scroll, drag, upload_file, wait, get_page_data, query, snapshot, screenshot, storage, console, network, dialog, assert)'),
     locators: z.array(locatorSchema).optional().describe('Ordered fallback locators (CSS / role+text / XPath) tried in priority order'),
     sourceLocators: z.array(locatorSchema).optional().describe('Ordered source locators for drag'),
     targetLocators: z.array(locatorSchema).optional().describe('Ordered target locators for drag'),

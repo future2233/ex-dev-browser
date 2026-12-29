@@ -1,6 +1,6 @@
-# Ex-Dev Browser 27 MCP Tools & HTTP `/rpc` `/scripts` Quick Reference
+# Ex-Dev Browser 28 MCP Tools & HTTP `/rpc` `/scripts` Quick Reference
 
-## 1. All 27 MCP Tools (`ex-dev-browser`)
+## 1. All 28 MCP Tools (`ex-dev-browser`)
 
 > **Dynamic `timeoutMs`**: All tools (except `browser_status`) accept an optional `timeoutMs` (`1000`–`300000` ms; default `30000` ms for standard RPCs, `15000` ms for navigation/screenshot, `10000` ms for `browser_wait`, `4000` ms per level up to `120000` ms for `browser_select`) so agents can dynamically widen timeouts on slow/laggy pages. Default RPC timeout can also be overridden globally via `EX_DEV_RPC_TIMEOUT_MS`.
 
@@ -19,6 +19,7 @@
 | | `browser_storage` | `storage` | `tabId`, `area` (`state`/`local`/`session`/`cookies`), `operation` (`get`/`set`/`remove`/`clear`), `key`, `value` |
 | **Observability** | `browser_console` | `console` | `tabId`, `frameId`, `allFrames`, `levels` (`log`/`info`/`warn`/`error`/`debug`/`pageerror`/`csp`/`browser-error`), `search`, `limit`, `clear` |
 | | `browser_network` | `network` | `tabId`, `source` (`all`/`api`/`webRequest`), `urlContains`, `method`, `statusMin`, `statusMax`, `failedOnly`, `resourceTypes`, `includeBodies`, `maxBodyChars`, `limit`, `clear` |
+| | `browser_dialog` | `dialog` | `operation` (`arm`/`disarm`/`status`/`history`/`clear`), `tabId`, `allTabs`, `action`/`defaultAction` (`accept`/`dismiss`/`passthrough`), `defaultPromptText`, `rules` (`type`/`match`/`regex`/`action`/`promptText`/`once`), `ttlMs`, `type`, `search`, `limit`, `clear` |
 | **Interaction** | `browser_click` | `click` | `ref`/`selector`/`xpath`/`text`/`x,y`, `button`, `clickCount`, `modifiers`, `scrollIntoView`, `waitAfterMs` |
 | | `browser_fill` | `fill` | target + `value`, `mode` (`set`/`type`/`append`), `clear`, `delayMs`, `pressEnter`, `blur` |
 | | `browser_select` | `select` | target + `optionText`/`optionPath`/`value`/`values`/`optionIndex`, `searchText`, `forceDynamic`, `timeoutMs` |

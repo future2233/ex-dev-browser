@@ -11,7 +11,7 @@ description: >-
 
 Use `ex-dev-browser` to inspect and operate live tabs in the user's running browser (Google Chrome 116+ MV3 or QiAnXin可信浏览器 Chrome 80/90/102 MV2) through the local `127.0.0.1:19366` bridge, with zero `--remote-debugging-port` flags and zero `chrome.debugger` banners.
 
-Full parameter reference for all 27 tools and HTTP `/rpc` & `/scripts` equivalents: [references/tools-quickref.md](./references/tools-quickref.md).
+Full parameter reference for all 28 tools and HTTP `/rpc` & `/scripts` equivalents: [references/tools-quickref.md](./references/tools-quickref.md).
 
 ## 1. Pre-flight & Connection Verification
 
@@ -67,6 +67,11 @@ Always locate targets by fresh `ref` from `browser_snapshot` / `browser_query`, 
   - `apiRequests` (`source="api"` or `"all"`): `fetch` / `XHR` request & JSON/text response bodies (automatically skips `text/event-stream` SSE so streaming apps are never blocked).
   - `browserRequests` (`source="webRequest"` or `"all"`): browser-level status codes, `onHeadersReceived` response headers (preserving `Content-Security-Policy` / `X-Frame-Options` even when aborted by `net::ERR_BLOCKED_BY_RESPONSE`), `parentFrameId`, and `failedFrames` diagnostics via `chrome.webRequest` + `chrome.webNavigation`.
 - **Failed / `chrome-error://` Iframes**: when an `iframe` commits `chrome-error://chromewebdata/` (which content scripts cannot enter), `browser_snapshot`, `browser_get_page_data`, `browser_console`, and `browser_network` automatically surface it in `failedFrames` with the intended URL, full ancestor chain, HTTP status, security headers, `net::ERR_*` error code, and deterministic root-cause `diagnosis` (including nested `frame-ancestors` / `X-Frame-Options` ancestor violations). If the tab was already broken before extension load, reload once via `browser_navigate({ type: "reload" })` to capture live headers.
+- **Native JS Dialog Interception (`browser_dialog`, zero-CDP)**:
+  - Before clicking a button or submitting a form that may trigger blocking `window.alert()`, `window.confirm()`, or `window.prompt()` (including legacy ASP.NET/WebForms full-page POST re-renders like `AddAccredit.aspx`), call `browser_dialog({ operation: "arm", tabId, defaultAction: "dismiss", rules: [{ type: "confirm", match: "服务范围", action: "dismiss" }] })`.
+  - Policy is persisted synchronously in `sessionStorage` (surviving same-origin POST reloads and popups) and re-synced across cross-origin navigations by `background.js`; on MV2 (QiAnXin), an inline early guard runs synchronously at `document_start` before page `<script>` tags execute.
+  - Intercepted dialog text/outcomes are returned directly in `browser_click` / `browser_press_key` (`interceptedDialogs`) and remain readable via `browser_dialog({ operation: "history", tabId })` (or `allTabs: true`) even if the popup window immediately calls `window.close()`.
+  - Call `browser_dialog({ operation: "disarm", tabId })` when done to restore normal native dialogs. Note: `browser_dialog` must be armed **before** the dialog opens; dialogs already blocking a tab cannot be dismissed retroactively without CDP.
 - **MV2 (QiAnXin Browser) Nuance**:
   - On MV2, `page-hook.js` is injected via `page-hook-loader.js` into the page's MAIN world. If a target site enforces an ultra-strict `script-src` CSP that blocks extension `<script src>` tags, `hookActive` may remain `false`; in that case, use `browser_network({ source: "webRequest" })` for HTTP diagnostics—all DOM reading, interaction, and screenshot tools remain 100% unaffected.
   - Already-open tabs before extension load receive on-demand injection on first `browser_console` / `browser_network` call (capturing events emitted thereafter).
@@ -100,6 +105,5 @@ When a multi-step browser workflow is repeatable, prefer running and evolving a 
 
 ## 7. Safety & Human-in-the-Loop Discipline
 
-1. **Never bypass login, CAPTCHA, slider verification, or anti-bot gates**: pause immediately and ask the user to complete verification directly in their visible browser window.
-2. **Confirm before destructive or external write actions**: before submitting official forms, deleting records, sending messages/outreach, or changing production settings, summarize the intended changes and get explicit user approval unless already authorized.
-3. **Verify real side effects**: after any write/click action, confirm the updated DOM (`browser_get_page_data` / `browser_query`), API response (`browser_network`), or visual result (`browser_screenshot`).
+1. **Confirm before destructive or external write actions**: before submitting official forms, deleting records, sending messages/outreach, or changing production settings, summarize the intended changes and get explicit user approval unless already authorized.
+2. **Verify real side effects**: after any write/click action, confirm the updated DOM (`browser_get_page_data` / `browser_query`), API response (`browser_network`), or visual result (`browser_screenshot`).

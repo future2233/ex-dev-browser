@@ -19,7 +19,7 @@
 
 ```mermaid
 flowchart LR
-  A["本机 Agent / IDE / Agent Harness"] -->|"MCP stdio"| M["mcp/index.mjs (27 个 browser_* 工具)"]
+  A["本机 Agent / IDE / Agent Harness"] -->|"MCP stdio"| M["mcp/index.mjs (28 个 browser_* 工具)"]
   H["自定义 Harness / 脚本"] -->|"HTTP POST /rpc & /scripts"| B["mcp/bridge.mjs (127.0.0.1:19366)"]
   M -->|"Host 模式直连 / Proxy 模式转发"| B
   B <-->|"WS /ws (Origin=固定扩展ID校验 + 20s心跳)"| BG["extension/background.js (MV3 SW + webRequest)"]
@@ -37,7 +37,8 @@ ex-dev/
 │   ├── _locales/               # 中/英双语本地化（zh_CN / en）
 │   ├── background.js           # 后台脚本（MV3 SW / MV2 常驻页双兼容）：WS 重连保活、多帧聚合、webRequest、标签页调度
 │   ├── content.js              # 动态 DOM / open Shadow DOM 采集与全类型交互引擎（Chrome 80+ 兼容）
-│   ├── page-hook.js            # MAIN-world 被动钩子：Console/异常与 Fetch/XHR 响应体环形缓冲
+│   ├── page-hook.js            # MAIN-world 被动钩子：Console/异常、Fetch/XHR 响应体与原生弹窗（alert/confirm/prompt）拦截
+│   ├── dialog-relay.js         # MV3 document_start 独立世界转发器：将弹窗拦截事件实时同步到后台（支持 window.close() 自动关闭窗口场景）
 │   ├── popup.html/css/js       # 简洁弹窗：配对状态、扩展 ID、一键启停、折叠高级设置与操作日志
 │   ├── options.html/css/js     # 完整选项页：连接参数、扩展元信息、恢复默认与审计日志
 │   └── icons/                  # 16 / 32 / 48 / 128 标准 PNG 图标
@@ -48,7 +49,7 @@ ex-dev/
 │   ├── index.mjs               # MCP stdio 服务入口（自动 Host/Proxy 模式）
 │   ├── http-server.mjs         # MCP Streamable HTTP 服务入口（/mcp + /health，适配 HTTP MCP Harness）
 │   ├── bridge.mjs              # 本机 WS + HTTP(/health, /rpc, /scripts, /trace) 桥接、录制与安全校验层
-│   ├── tools.mjs               # 27 个 MCP 工具注册与 zod Schema
+│   ├── tools.mjs               # 28 个 MCP 工具注册与 zod Schema
 │   ├── script-store.mjs        # 持久化剧本仓库（~/.ex-dev/scripts）+ 独立 .mjs/.py 导出器
 │   ├── script-recorder.mjs     # 自动动作轨迹缓冲与剧本编译器（去噪、稳定定位指纹、密码脱敏、参数化）
 │   ├── script-engine.mjs       # 零 LLM 剧本回放引擎（模板变量、Auto-Wait、定位降级、断点上下文自愈）

@@ -26,6 +26,7 @@ export const SUPPORTED_SCRIPT_ACTIONS = new Set([
   'storage',
   'console',
   'network',
+  'dialog',
   'assert'
 ]);
 

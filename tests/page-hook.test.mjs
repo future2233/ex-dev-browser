@@ -238,3 +238,111 @@ test('page-hook captures in-document securitypolicyviolation CSP events and supp
   const viaErrorLevel = await engine.handleAction('console', { levels: ['error'] });
   assert.equal(viaErrorLevel.data.entries.length, 1);
 });
+
+test('page-hook dialog interception: passthrough by default, rule/default arming, once rules, sessionStorage persistence across POST reload, and MV2 early guard handoff', async () => {
+  const { window, engine } = mountHookedPage('https://h4a.intranet.test/AddAccredit.aspx');
+
+  const nativeCalls = [];
+  // Replace originals via fresh page-hook mount with spy native alert/confirm/prompt
+  const dom2 = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'https://h4a.intranet.test/AddAccredit.aspx',
+    pretendToBeVisual: true,
+    runScripts: 'outside-only'
+  });
+  const win = dom2.window;
+  win.alert = (m) => { nativeCalls.push(['alert', m]); };
+  win.confirm = (m) => { nativeCalls.push(['confirm', m]); return true; };
+  win.prompt = (m, d) => { nativeCalls.push(['prompt', m, d]); return 'native-user'; };
+
+  new win.Function('globalThis', pageHookSource)(win);
+  new win.Function('globalThis', contentSource)(win);
+  const eng = win.__EX_DEV_CREATE_ENGINE__(win, win.document);
+
+  // 1. Disarmed by default -> passes through to native dialogs and still logs them
+  win.alert('native hello');
+  assert.equal(win.confirm('native ok?'), true);
+  assert.equal(win.prompt('native input', 'def'), 'native-user');
+  assert.equal(nativeCalls.length, 3);
+
+  const beforeArm = await eng.handleAction('dialog', { operation: 'history' });
+  assert.equal(beforeArm.ok, true);
+  assert.equal(beforeArm.data.policy.enabled, false);
+  assert.equal(beforeArm.data.entries.length, 3);
+  assert.equal(beforeArm.data.entries[0].intercepted, false);
+
+  // 2. Arm with ordered rules + defaultAction + once rule
+  const armRes = await eng.handleAction('dialog', {
+    operation: 'arm',
+    defaultAction: 'accept',
+    defaultPromptText: 'default-answer',
+    rules: [
+      { id: 'skip-scope', type: 'confirm', match: '服务范围', action: 'dismiss' },
+      { id: 'one-shot-prompt', type: 'prompt', regex: '审批意见', action: 'accept', promptText: '同意授权', once: true }
+    ]
+  });
+  assert.equal(armRes.ok, true);
+  assert.equal(armRes.data.policy.enabled, true);
+
+  nativeCalls.length = 0;
+  assert.equal(win.confirm('是否启用服务范围设置？'), false);
+  assert.equal(win.prompt('请输入审批意见', '默认'), '同意授权');
+  // Second prompt hits defaultAction/defaultPromptText because once rule was consumed
+  assert.equal(win.prompt('请输入审批意见', '默认'), 'default-answer');
+  win.alert('保存成功');
+  assert.equal(nativeCalls.length, 0, 'Armed dialogs must never call native blocking alert/confirm/prompt');
+
+  const hist = await eng.handleAction('dialog', { operation: 'history', clear: false });
+  assert.equal(hist.data.entries.length, 7);
+  const scopeEvt = hist.data.entries.find((e) => e.message.includes('服务范围'));
+  assert.equal(scopeEvt.intercepted, true);
+  assert.equal(scopeEvt.action, 'dismiss');
+  assert.equal(scopeEvt.returnValue, false);
+  assert.equal(scopeEvt.matchedRuleId, 'skip-scope');
+
+  // 3. Simulate full POST re-render on same origin: transfer sessionStorage to a brand-new JSDOM window
+  // AND simulate MV2 early inline guard running BEFORE page-hook.js loads!
+  const persistedPolicy = win.sessionStorage.getItem('__ex_dev_dialog_policy_v1__');
+  const persistedHistory = win.sessionStorage.getItem('__ex_dev_dialog_history_v1__');
+  assert.ok(persistedPolicy, 'Armed policy must persist in sessionStorage');
+  assert.ok(persistedHistory, 'Intercepted history must persist in sessionStorage');
+
+  const mv2LoaderSource = fs.readFileSync(path.resolve(__dirname, '../extension-mv2/page-hook-loader.js'), 'utf8');
+  const domPost = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'https://h4a.intranet.test/AddAccredit.aspx',
+    pretendToBeVisual: true,
+    runScripts: 'outside-only'
+  });
+  const winPost = domPost.window;
+  const postNativeCalls = [];
+  winPost.alert = (m) => { postNativeCalls.push(['alert', m]); };
+  winPost.confirm = (m) => { postNativeCalls.push(['confirm', m]); return true; };
+  winPost.prompt = (m, d) => { postNativeCalls.push(['prompt', m, d]); return 'native'; };
+  winPost.sessionStorage.setItem('__ex_dev_dialog_policy_v1__', persistedPolicy);
+  winPost.sessionStorage.setItem('__ex_dev_dialog_history_v1__', persistedHistory);
+
+  // Extract & execute MV2 synchronous early guard BEFORE page-hook.js loads
+  new winPost.Function('globalThis', mv2LoaderSource)(winPost);
+  new winPost.Function(winPost.__EX_DEV_EARLY_DIALOG_GUARD_SOURCE__)();
+
+  // Inline <script> at top of POST re-render fires confirm() BEFORE page-hook.js finishes loading!
+  const earlyConfirmRet = winPost.confirm('是否启用服务范围设置？');
+  assert.equal(earlyConfirmRet, false);
+  assert.equal(postNativeCalls.length, 0, 'MV2 early inline guard must block native confirm before page-hook.js loads');
+
+  // Now full page-hook.js loads and hands off seamlessly using preserved originals
+  new winPost.Function('globalThis', pageHookSource)(winPost);
+  new winPost.Function('globalThis', contentSource)(winPost);
+  const engPost = winPost.__EX_DEV_CREATE_ENGINE__(winPost, winPost.document);
+
+  const postHist = await engPost.handleAction('dialog', { operation: 'history', search: '服务范围' });
+  assert.equal(postHist.data.entries.length, 2, 'Should preserve pre-POST and early-guard post-POST confirm records');
+
+  // Disarm restores real native confirm (proving originals were NOT double-wrapped!)
+  await engPost.handleAction('dialog', { operation: 'disarm' });
+  assert.equal(winPost.confirm('manual check'), true);
+  assert.equal(postNativeCalls.length, 1);
+
+  // Sanity check untouched initial window still works
+  assert.ok(window);
+  assert.ok(engine);
+});

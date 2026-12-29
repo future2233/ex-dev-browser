@@ -154,6 +154,10 @@ export function compileTraceToScript(entries = [], options = {}) {
     if (includeActions) return includeActions.has(e.action);
     if (includeObservations) return true;
     if (DEFAULT_NOISE_ACTIONS.has(e.action)) return false;
+    if (e.action === 'dialog') {
+      const op = String(e.params?.operation || 'status').toLowerCase();
+      if (op !== 'arm' && op !== 'set' && op !== 'disarm') return false;
+    }
     return true;
   });
 
